@@ -41,8 +41,8 @@ init_db()
 TERRITORIOS_YARACUY = [
     "Circuito 01 - Eje Metropolitano",
     "Circuito 02 - Eje Nirgua-Productivo Sur",
-    "Circuito 03 - Eje Centro-Occidente",
-    "Circuito 04 - Eje Centro-Norte",
+    "Circuito 03 - Eje Centro-Occidente Bruzual / Urachiche / Paez / Pena",
+    "Circuito 04 - Eje Centro-Norte Sucre / Aristides Bastidas / La Trinidad",
     "Circuito 05 - Eje Bolívar / Veroes / Monge",
     "Circuito 06 - Eje Costero Morón / Pto. Cabello"
 ]
