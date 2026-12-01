@@ -1,5 +1,6 @@
 
 import os
+import json
 import io
 import re
 from pathlib import Path
@@ -41,9 +42,9 @@ init_db()
 
 TERRITORIOS_YARACUY = [
     "Circuito 01 - Eje Metropolitano San Felipe / Independencia / Cocorote",
-    "Circuito 02 - Eje Productivo Sur Nirgua / Montalban / Bejuma / Miranda",
-    "Circuito 03 - Eje Centro-Occidente Bruzual / Urechiche / Paez / Pena",
-    "Circuito 04 - Eje Centro-Norte Sucre / Aristides Bastidas / La Trinidad",
+    "Circuito 02 - Eje Productivo Sur Nirgua / Montalban / Miranda / Bejuma",
+    "Circuito 03 - Eje Centro-Occidente Bruzual / Urachiche / Paez / Pena",
+    "Circuito 04 - Eje Centro-Norte Sucre / Aristides Bastida / La Trinidad",
     "Circuito 05 - Eje Bolívar / Veroes / Monge",
     "Circuito 06 - Eje Costero Morón / Pto. Cabello"
 ]
@@ -76,6 +77,40 @@ TRANSICIONES_PREVENTA = {
 }
 
 
+BCV_BACKUP_FILE = BASE_DIR / "bcv_rate_backup.json"
+SKUS_BACKUP_FILE = BASE_DIR / "inventario_skus_persistentes.json"
+
+
+def _leer_tasa_respaldo() -> dict:
+    tasa_def = 46.50
+    try:
+        if "TASA_BCV_INICIAL" in st.secrets:
+            tasa_def = float(st.secrets["TASA_BCV_INICIAL"])
+    except Exception:
+        pass
+    if BCV_BACKUP_FILE.exists():
+        try:
+            data = json.loads(BCV_BACKUP_FILE.read_text(encoding="utf-8"))
+            if float(data.get("tasa_bcv", 0)) > 0:
+                return data
+        except Exception:
+            pass
+    ahora = datetime.now()
+    return {
+        "tasa_bcv": tasa_def,
+        "actualizada_en": ahora.strftime("%Y-%m-%d %H:%M:%S"),
+        "expira_en": (ahora + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),
+        "modificada_por": "gerencia"
+    }
+
+
+def _escribir_tasa_respaldo(data: dict):
+    try:
+        BCV_BACKUP_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def asegurar_tabla_tasa_bcv():
     conn = get_connection()
     cur = conn.cursor()
@@ -88,16 +123,31 @@ def asegurar_tabla_tasa_bcv():
         modificada_por TEXT NOT NULL
     )
     """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS historial_tasa_bcv (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tasa_bcv REAL NOT NULL,
+        actualizada_en TEXT NOT NULL,
+        expira_en TEXT NOT NULL,
+        modificada_por TEXT NOT NULL
+    )
+    """)
     cur.execute("SELECT COUNT(*) FROM configuracion_tasa_bcv WHERE id = 1")
     if cur.fetchone()[0] == 0:
-        ahora = datetime.now()
-        expira = ahora + timedelta(hours=24)
+        respaldo = _leer_tasa_respaldo()
         cur.execute(
             """
             INSERT INTO configuracion_tasa_bcv (id, tasa_bcv, actualizada_en, expira_en, modificada_por)
             VALUES (1, ?, ?, ?, ?)
             """,
-            (46.50, ahora.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S"), "gerencia")
+            (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
+        )
+        cur.execute(
+            """
+            INSERT INTO historial_tasa_bcv (tasa_bcv, actualizada_en, expira_en, modificada_por)
+            VALUES (?, ?, ?, ?)
+            """,
+            (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
         )
         conn.commit()
     conn.close()
@@ -134,6 +184,8 @@ def guardar_tasa_bcv_administrador(nueva_tasa: float, usuario_admin: str):
     asegurar_tabla_tasa_bcv()
     ahora = datetime.now()
     expira = ahora + timedelta(hours=24)
+    act_str = ahora.strftime("%Y-%m-%d %H:%M:%S")
+    exp_str = expira.strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
@@ -142,9 +194,77 @@ def guardar_tasa_bcv_administrador(nueva_tasa: float, usuario_admin: str):
         SET tasa_bcv = ?, actualizada_en = ?, expira_en = ?, modificada_por = ?
         WHERE id = 1
         """,
-        (float(nueva_tasa), ahora.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S"), usuario_admin)
+        (float(nueva_tasa), act_str, exp_str, usuario_admin)
+    )
+    cur.execute(
+        """
+        INSERT INTO historial_tasa_bcv (tasa_bcv, actualizada_en, expira_en, modificada_por)
+        VALUES (?, ?, ?, ?)
+        """,
+        (float(nueva_tasa), act_str, exp_str, usuario_admin)
     )
     conn.commit()
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
+    conn.close()
+    _escribir_tasa_respaldo({
+        "tasa_bcv": float(nueva_tasa),
+        "actualizada_en": act_str,
+        "expira_en": exp_str,
+        "modificada_por": usuario_admin
+    })
+
+
+def respaldar_catalogo_skus_persistente():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
+               costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega
+        FROM inventario ORDER BY sku ASC
+    """)
+    filas = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    try:
+        SKUS_BACKUP_FILE.write_text(json.dumps(filas, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def restaurar_skus_faltantes_desde_respaldo():
+    if not SKUS_BACKUP_FILE.exists():
+        return
+    try:
+        filas = json.loads(SKUS_BACKUP_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not filas:
+        return
+    conn = get_connection()
+    cur = conn.cursor()
+    restaurados = 0
+    for item in filas:
+        cur.execute("SELECT COUNT(*) FROM inventario WHERE sku = ?", (item["sku"],))
+        if cur.fetchone()[0] == 0:
+            cur.execute(
+                """
+                INSERT INTO inventario
+                (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
+                 costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["sku"], item["nombre"], item["categoria"], item["unidad_medida"],
+                    float(item["stock_actual"]), float(item["stock_minimo"]),
+                    float(item["costo_unitario_usd"]), float(item["precio_detal_usd"]),
+                    float(item["precio_mayor_usd"]), item.get("ubicacion_bodega") or "Almacén Principal Nirgua"
+                )
+            )
+            restaurados += 1
+    if restaurados > 0:
+        conn.commit()
     conn.close()
 
 
@@ -161,6 +281,7 @@ def asegurar_columnas_inventario():
         cur.execute("ALTER TABLE inventario ADD COLUMN precio_mayor_usd REAL NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
+    restaurar_skus_faltantes_desde_respaldo()
 
 
 def asegurar_esquema_comercial_extendido():
@@ -2062,7 +2183,7 @@ with st.sidebar:
     if estado_tasa["vigente"]:
         st.caption(f"Vigencia activa: vence en {estado_tasa['tiempo_restante']} ({estado_tasa['expira_en']})")
     else:
-        st.warning(f"Ciclo de 24h vencido el {estado_tasa['expira_en']}. Requiere actualización del Administrador.")
+        st.warning(f"Ciclo de 24h vencido el {estado_tasa['expira_en']}. Se mantiene activa la última tasa fijada (Bs {tasa_bcv_global:,.2f}/$) hasta nueva actualización del Administrador.")
 
     if es_admin:
         with st.form("form_tasa_bcv_admin"):
@@ -2110,9 +2231,9 @@ st.markdown(f"""
 """, unsafe_allow_html=True)
 
 if not estado_tasa["vigente"]:
-    st.error(
-        f"La tasa BCV registrada (Bs {tasa_bcv_global:,.2f}/$) cumplió su ventana de 24 horas el {estado_tasa['expira_en']}. "
-        "Solicite al usuario Administrador (`gerencia`) actualizarla antes de emitir nuevos comprobantes."
+    st.warning(
+        f"La tasa BCV fijada por el Administrador (Bs {tasa_bcv_global:,.2f}/$) cumplió su ventana de 24 horas el {estado_tasa['expira_en']} "
+        "y permanece vigente sin revertir a valores anteriores hasta que `gerencia` actualice la tasa."
     )
 
 # ==============================================================================
@@ -2303,6 +2424,10 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                     "Materia Prima Agrícola",
                     "Insumos Agrícolas",
                     "Herramientas Agrícolas",
+                    "Suministros Operativos",
+                    "Materiales",
+                    "Mobiliario y Enseres",
+                    "Equipos y Maquinaria",
                     "Otros Alimentos"
                 ]
             )
@@ -2352,8 +2477,14 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                         )
                     )
                     conn.commit()
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
                     conn.close()
-                    st.success(f"Propiedades del SKU `{sku_val}` actualizadas correctamente.")
+                    respaldar_catalogo_skus_persistente()
+                    registrar_auditoria_comercial(user, "Inventario", "ACTUALIZAR_SKU", sku_val, f"{nombre_val} | {categoria_val}")
+                    st.success(f"Propiedades del SKU `{sku_val}` actualizadas y respaldadas correctamente.")
                 else:
                     cur.execute(
                         """
@@ -2397,8 +2528,14 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                             )
                         )
                     conn.commit()
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
                     conn.close()
-                    st.success(f"SKU `{sku_val}` registrado con todas sus propiedades.")
+                    respaldar_catalogo_skus_persistente()
+                    registrar_auditoria_comercial(user, "Inventario", "CREAR_SKU", sku_val, f"{nombre_val} | Stock inicial: {stock_actual_val}")
+                    st.success(f"SKU `{sku_val}` registrado y respaldado de forma permanente en la base de datos.")
 
         df_inv_actual = query_df(
             """
@@ -2487,75 +2624,180 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
 # MÓDULO 2: UNIDAD DE COMPRAS Y ABASTECIMIENTO
 # ==============================================================================
 elif modulo_activo == "2. Compras y Acopio Agrícola":
-    st.subheader("Unidad de Compras, Acopio de Cosechas y Abastecimiento")
+    st.subheader("Unidad de Compras, Acopio Agrícola, Suministros, Materiales, Mobiliario y Equipos")
     df_inv = query_df("SELECT * FROM inventario")
 
-    tab1, tab2 = st.tabs(["Emitir Orden de Compra / Liquidación al Productor", "Registro Histórico de Compras"])
+    tab1, tab2 = st.tabs(["Emitir Orden de Compra / Adquisición", "Registro Histórico de Compras"])
 
     with tab1:
         with st.form("form_compra"):
             c1, c2, c3 = st.columns(3)
-            tipo_adq = c1.selectbox("Tipo de Adquisición", ["Acopio de Cosecha (Pequeños Productores)", "Compra Insumos Agrícolas", "Compra Herramientas Agrícolas", "Servicio de Maquila / Empaque"])
-            proveedor = c2.text_input("Productor / Asociación / Proveedor", placeholder="Ej: Comité Cafetalero Aroa")
-            rif_prov = c3.text_input("Cédula o RIF", placeholder="Ej: V-14523698")
+            tipo_adq = c1.selectbox(
+                "Tipo de Adquisición",
+                [
+                    "Acopio de Cosecha (Pequeños Productores)",
+                    "Compra Insumos Agrícolas",
+                    "Compra Herramientas Agrícolas",
+                    "Compra de Suministros",
+                    "Compra de Materiales",
+                    "Compra de Mobiliario",
+                    "Compra de Equipos",
+                    "Servicio de Maquila / Empaque"
+                ]
+            )
+            proveedor = c2.text_input("Productor / Asociación / Proveedor", placeholder="Ej: Comité Cafetalero Aroa / Distribuidora Industrial")
+            rif_prov = c3.text_input("Cédula o RIF", placeholder="Ej: V-14523698 / J-40123456-7")
 
             c4, c5, c6 = st.columns(3)
             origen_geo = c4.text_input("Municipio y Estado de Origen", value="Nirgua, Yaracuy")
-            prod_compra = c5.selectbox("Rubro Adquirido", df_inv["sku"] + " | " + df_inv["nombre"])
+            opciones_rubro = ["NUEVO-ITEM | Registrar Ítem Directo en Orden (Sin SKU previo)"] + (df_inv["sku"] + " | " + df_inv["nombre"]).tolist()
+            prod_compra = c5.selectbox("Rubro / SKU Catalogado", opciones_rubro)
             cant_compra = c6.number_input("Cantidad Adquirida", min_value=1.0, value=10.0)
+
+            c_det1, c_det2, c_det3 = st.columns(3)
+            desc_directa_comp = c_det1.text_input(
+                "Descripción Específica (Suministro / Material / Mobiliario / Equipo)",
+                placeholder="Ej: Escritorio ejecutivo, Selladora térmica, Bolsas trilaminadas, Resmas..."
+            )
+            unidad_directa_comp = c_det2.text_input("Unidad de Medida", value="Unidad")
+            ubicacion_dest_comp = c_det3.text_input("Ubicación / Área Asignada", value="Almacén Principal Nirgua")
 
             c7, c8 = st.columns(2)
             costo_u = c7.number_input("Precio de Compra Unitario ($)", min_value=0.1, value=22.0)
             est_pago = c8.selectbox("Condición Financiera", ["Pendiente por Tesorería", "Pagado Contado", "Cruce por Insumos / Herramientas"])
-            obs_comp = st.text_area("Notas de Compra y Calidad del Grano / Insumo")
+            obs_comp = st.text_area("Notas de Compra, Especificaciones Técnicas y Calidad")
 
             submitted_compra = st.form_submit_button("Aprobar Orden de Compra y Generar Comprobante PDF", type="primary")
 
         if submitted_compra:
             if not proveedor.strip() or not rif_prov.strip():
                 st.error("Debe indicar el nombre del Productor/Proveedor y su Cédula o RIF.")
+            elif prod_compra.startswith("NUEVO-ITEM") and not desc_directa_comp.strip():
+                st.error("Indique la descripción específica del suministro, material, mobiliario o equipo adquirido.")
             else:
-                sku_c = prod_compra.split(" | ")[0]
-                prod_row = df_inv[df_inv["sku"] == sku_c].iloc[0]
-                total_usd = cant_compra * costo_u
-                total_bs = total_usd * tasa_bcv_global
                 cod_comp = generar_codigo("COMP", "compras")
                 fecha_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                total_usd = round(float(cant_compra) * float(costo_u), 2)
+                total_bs = round(total_usd * float(tasa_bcv_global), 2)
+
+                mapa_cat_compra = {
+                    "Compra de Suministros": ("SUM", "Suministros Operativos"),
+                    "Compra de Materiales": ("MAT", "Materiales"),
+                    "Compra de Mobiliario": ("MOB", "Mobiliario y Enseres"),
+                    "Compra de Equipos": ("EQP", "Equipos y Maquinaria"),
+                    "Compra Insumos Agrícolas": ("INS", "Insumos Agrícolas"),
+                    "Compra Herramientas Agrícolas": ("HER", "Herramientas Agrícolas"),
+                    "Servicio de Maquila / Empaque": ("MAQ", "Suministros Operativos"),
+                    "Acopio de Cosecha (Pequeños Productores)": ("ACO", "Materia Prima Agrícola"),
+                }
+                pref_sku, cat_inv = mapa_cat_compra.get(tipo_adq, ("CMP", "Suministros Operativos"))
 
                 conn = get_connection()
                 cur = conn.cursor()
+
+                if prod_compra.startswith("NUEVO-ITEM"):
+                    sku_c = generar_codigo(pref_sku, "inventario")
+                    nombre_rubro_pdf = desc_directa_comp.strip()
+                    cur.execute(
+                        """
+                        INSERT INTO inventario
+                        (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
+                         costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
+                        VALUES (?, ?, ?, ?, ?, 1.0, ?, 0.0, 0.0, ?)
+                        """,
+                        (
+                            sku_c,
+                            nombre_rubro_pdf,
+                            cat_inv,
+                            unidad_directa_comp.strip() or "Unidad",
+                            float(cant_compra),
+                            float(costo_u),
+                            ubicacion_dest_comp.strip() or "Almacén Principal Nirgua"
+                        )
+                    )
+                else:
+                    sku_c = prod_compra.split(" | ")[0]
+                    prod_row = df_inv[df_inv["sku"] == sku_c].iloc[0]
+                    nombre_rubro_pdf = desc_directa_comp.strip() or prod_row["nombre"]
+                    cur.execute(
+                        "UPDATE inventario SET stock_actual = stock_actual + ?, costo_unitario_usd = ? WHERE sku = ?",
+                        (float(cant_compra), float(costo_u), sku_c)
+                    )
+
                 cur.execute("""
                     INSERT INTO compras (codigo_compra, fecha, proveedor_productor, cedula_rif, municipio_estado, tipo_adquisicion, sku, cantidad, costo_unitario_usd, total_usd, tasa_bcv, total_bs, estado_pago, observaciones, responsable)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (cod_comp, fecha_str, proveedor, rif_prov, origen_geo, tipo_adq, sku_c, cant_compra, costo_u, total_usd, tasa_bcv_global, total_bs, est_pago, obs_comp, user["username"]))
-                cur.execute("UPDATE inventario SET stock_actual = stock_actual + ?, costo_unitario_usd = ? WHERE sku = ?", (cant_compra, costo_u, sku_c))
+                """, (
+                    cod_comp, fecha_str, proveedor.strip(), rif_prov.strip(), origen_geo.strip(),
+                    tipo_adq, sku_c, float(cant_compra), float(costo_u), total_usd,
+                    float(tasa_bcv_global), total_bs, est_pago,
+                    f"[{nombre_rubro_pdf}] {obs_comp.strip()}".strip(), user["username"]
+                ))
+
+                cod_ent_comp = generar_codigo("ENT", "movimientos_almacen")
+                cur.execute(
+                    """
+                    INSERT INTO movimientos_almacen
+                    (codigo_doc, fecha, tipo_movimiento, sku, cantidad, lote, origen_destino, responsable, observaciones)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cod_ent_comp, fecha_str, f"Entrada - {tipo_adq}", sku_c, float(cant_compra),
+                        cod_comp, proveedor.strip(), user["username"],
+                        f"Ingreso automático desde orden {cod_comp} ({nombre_rubro_pdf})"
+                    )
+                )
+
+                if tipo_adq in ["Compra de Suministros", "Compra de Materiales", "Compra de Mobiliario", "Compra de Equipos"]:
+                    cod_gc_comp = generar_codigo("CST", "gastos_costos")
+                    clasif_auto = "Costo Indirecto" if tipo_adq in ["Compra de Suministros", "Compra de Materiales"] else "Gasto Operativo"
+                    cur.execute(
+                        """
+                        INSERT INTO gastos_costos
+                        (codigo_registro, fecha, clasificacion, naturaleza, centro_costo,
+                         rubro_o_sku, concepto, monto_usd, tasa_bcv, monto_bs, estado_aprobacion, responsable)
+                        VALUES (?, ?, ?, 'Variable', 'Compras y Acopio', ?, ?, ?, ?, ?, 'Aprobado', ?)
+                        """,
+                        (
+                            cod_gc_comp, fecha_str, clasif_auto, f"{sku_c} - {nombre_rubro_pdf}",
+                            f"{tipo_adq}: {nombre_rubro_pdf} ({cod_comp})", total_usd,
+                            float(tasa_bcv_global), total_bs, user["username"]
+                        )
+                    )
+
                 conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
                 conn.close()
+                respaldar_catalogo_skus_persistente()
+                registrar_auditoria_comercial(user, "Compras", "ORDEN_COMPRA", cod_comp, f"{tipo_adq} | {sku_c} ({nombre_rubro_pdf}) | ${total_usd:,.2f}")
 
                 pdf_bytes = generar_pdf_comprobante(
-                    titulo_documento="Orden de Compra y Liquidación de Acopio",
+                    titulo_documento="Orden de Compra y Liquidación de Adquisición",
                     codigo_documento=cod_comp,
                     unidad_emisora="Unidad de Compras y Abastecimiento",
                     datos_generales={
-                        "Productor / Proveedor": proveedor,
-                        "Cédula / RIF": rif_prov,
-                        "Procedencia": origen_geo,
+                        "Productor / Proveedor": proveedor.strip(),
+                        "Cédula / RIF": rif_prov.strip(),
+                        "Procedencia": origen_geo.strip(),
                         "Modalidad": tipo_adq,
                         "Condición Pago": est_pago,
                         "Tasa BCV Aplicada": f"Bs {tasa_bcv_global:,.2f} / $"
                     },
-                    columnas_tabla=["SKU", "Descripción del Rubro", "Cantidad", "Precio Unit. ($)", "Total ($)"],
-                    filas_tabla=[[sku_c, prod_row["nombre"], f"{cant_compra:,.2f}", f"${costo_u:,.2f}", f"${total_usd:,.2f}"]],
+                    columnas_tabla=["SKU", "Descripción del Rubro / Bien", "Cantidad", "Precio Unit. ($)", "Total ($)"],
+                    filas_tabla=[[sku_c, nombre_rubro_pdf, f"{cant_compra:,.2f}", f"${costo_u:,.2f}", f"${total_usd:,.2f}"]],
                     totales={
                         "TOTAL DIVISAS ($):": f"${total_usd:,.2f}",
                         "TOTAL BOLÍVARES:": f"Bs {total_bs:,.2f}"
                     },
-                    observaciones=obs_comp or "Compra aprobada bajo tabla oficial de precios justos al productor.",
+                    observaciones=obs_comp or f"Adquisición registrada bajo modalidad: {tipo_adq}.",
                     firmas=("Analista de Compras", "Productor / Proveedor", "Autorizado Finanzas")
                 )
                 st.session_state.ultimo_pdf_compra = pdf_bytes
                 st.session_state.ultimo_cod_compra = cod_comp
-                st.success(f"Orden {cod_comp} registrada por ${total_usd:,.2f} (Bs {total_bs:,.2f}).")
+                st.success(f"Orden `{cod_comp}` ({tipo_adq}) registrada para `{sku_c} - {nombre_rubro_pdf}` por ${total_usd:,.2f} (Bs {total_bs:,.2f}).")
 
         if st.session_state.ultimo_pdf_compra is not None:
             st.download_button(
