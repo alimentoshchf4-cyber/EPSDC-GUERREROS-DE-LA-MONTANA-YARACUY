@@ -17,7 +17,49 @@ from database import (
     query_df,
     generar_codigo,
 )
-from pdf_generator import generar_pdf_comprobante
+try:
+    from pdf_generator import generar_pdf_comprobante
+except ImportError:
+    from fpdf import FPDF
+
+    def generar_pdf_comprobante(
+        titulo_documento: str,
+        codigo_documento: str,
+        unidad_emisora: str,
+        datos_generales: dict,
+        columnas_tabla: list,
+        filas_tabla: list,
+        totales: dict | None = None,
+        observaciones: str = "",
+        firmas: tuple = ("Responsable", "Conformidad", "Contraloría"),
+    ) -> bytes:
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.cell(0, 10, str(titulo_documento), ln=True)
+        pdf.set_font("Helvetica", "", 10)
+        pdf.cell(0, 7, f"Código: {codigo_documento} | Unidad: {unidad_emisora}", ln=True)
+        pdf.ln(3)
+        for k, v in (datos_generales or {}).items():
+            pdf.cell(0, 6, f"{k}: {v}", ln=True)
+        pdf.ln(4)
+        if columnas_tabla:
+            pdf.set_font("Helvetica", "B", 9)
+            pdf.cell(0, 7, " | ".join(str(c) for c in columnas_tabla), ln=True)
+            pdf.set_font("Helvetica", "", 9)
+            for fila in (filas_tabla or []):
+                pdf.cell(0, 6, " | ".join(str(x) for x in fila), ln=True)
+        if totales:
+            pdf.ln(4)
+            pdf.set_font("Helvetica", "B", 10)
+            for k, v in totales.items():
+                pdf.cell(0, 7, f"{k} {v}", ln=True)
+        if observaciones:
+            pdf.ln(3)
+            pdf.set_font("Helvetica", "I", 9)
+            pdf.multi_cell(0, 6, f"Observaciones: {observaciones}")
+        out = pdf.output(dest="S")
+        return bytes(out) if isinstance(out, (bytes, bytearray)) else str(out).encode("latin-1", errors="replace")
 
 st.set_page_config(
     page_title="ERP EPSDC Guerreros de la Montaña",
