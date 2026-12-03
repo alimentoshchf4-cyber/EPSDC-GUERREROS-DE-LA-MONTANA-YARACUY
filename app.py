@@ -1,4 +1,3 @@
-
 import os
 import json
 import io
@@ -8,7 +7,40 @@ from datetime import datetime, timedelta
 import streamlit as st
 import pandas as pd
 
-from database import init_db, autenticar_usuario, get_connection, query_df, generar_codigo
+from database import init_db, autenticar_usuario, get_connection as _raw_get_connection, query_df, generar_codigo
+
+
+class _PersistentConnProxy:
+    """Envoltorio transparente sobre SQLite que garantiza WAL checkpoint y respaldo JSON integral en cada commit."""
+    def __init__(self, real_conn):
+        self._conn = real_conn
+
+    def commit(self):
+        self._conn.commit()
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        try:
+            if "FULL_DB_SNAPSHOT_FILE" in globals():
+                snapshot = {"generado_en": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+                cur = self._conn.cursor()
+                for tabla in TABLAS_RESPALDO_INTEGRAL:
+                    try:
+                        cur.execute(f"SELECT * FROM {tabla}")
+                        snapshot[tabla] = [dict(r) for r in cur.fetchall()]
+                    except Exception:
+                        snapshot[tabla] = []
+                FULL_DB_SNAPSHOT_FILE.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def get_connection():
+    return _PersistentConnProxy(_raw_get_connection())
 from pdf_generator import generar_pdf_comprobante
 
 st.set_page_config(
@@ -41,11 +73,11 @@ def render_logo(logo_path: Path, caption_fallback: str = ""):
 init_db()
 
 TERRITORIOS_YARACUY = [
-    "Circuito 01 - Eje Metropolitano San Felipe / Independencia / Cocorote",
-    "Circuito 02 - Eje Productivo Sur Nirgua / Montalban / Miranda / Bejuma",
-    "Circuito 03 - Eje Centro-Occidente Bruzual / Urachiche / Paez / Pena",
-    "Circuito 04 - Eje Centro-Norte Sucre / Aristides Bastida / La Trinidad",
-    "Circuito 05 - Eje Bolívar / Veroes / Monge",
+    "Circuito 01 - Eje Metropolitano",
+    "Zona 02 - Eje Productivo Sur",
+    "Zona 03 - Eje Centro-Occidente",
+    "Zona 04 - Eje Centro-Norte",
+    "Zona 05 - Eje Bolívar / Veroes / Monge",
     "Circuito 06 - Eje Costero Morón / Pto. Cabello"
 ]
 
@@ -77,27 +109,74 @@ TRANSICIONES_PREVENTA = {
 }
 
 
-BCV_BACKUP_FILE = BASE_DIR / "bcv_rate_backup.json"
-SKUS_BACKUP_FILE = BASE_DIR / "inventario_skus_persistentes.json"
+PERSIST_DIR = Path(os.environ.get("ERP_DATA_DIR", str(BASE_DIR / "datos_persistentes")))
+PERSIST_DIR.mkdir(parents=True, exist_ok=True)
+BCV_BACKUP_FILE = PERSIST_DIR / "bcv_rate_backup.json"
+SKUS_BACKUP_FILE = PERSIST_DIR / "inventario_skus_persistentes.json"
+FULL_DB_SNAPSHOT_FILE = PERSIST_DIR / "erp_snapshot_completo.json"
+
+TABLAS_RESPALDO_INTEGRAL = [
+    "configuracion_tasa_bcv",
+    "historial_tasa_bcv",
+    "inventario",
+    "movimientos_almacen",
+    "compras",
+    "ventas",
+    "tesoreria",
+    "clientes_cartera",
+    "preventas",
+    "historial_preventas",
+    "bitacora_cartera",
+    "metas_comerciales",
+    "auditoria_comercial",
+    "metas_circuitos_diarias",
+    "registro_ventas_diarias",
+    "prospeccion_diaria",
+    "cuentas_tesoreria",
+    "facturas_emitidas",
+    "factura_items",
+    "movimientos_cxc",
+    "compromisos_cxp",
+    "gastos_costos",
+    "presupuestos_partidas",
+]
 
 
 def _leer_tasa_respaldo() -> dict:
-    tasa_def = 46.50
-    try:
-        if "TASA_BCV_INICIAL" in st.secrets:
-            tasa_def = float(st.secrets["TASA_BCV_INICIAL"])
-    except Exception:
-        pass
-    if BCV_BACKUP_FILE.exists():
+    # 1. Priorizar respaldo local persistente si existe y contiene una tasa actualizada
+    for ruta_bcv in [BCV_BACKUP_FILE, BASE_DIR / "bcv_rate_backup.json"]:
+        if ruta_bcv.exists():
+            try:
+                data = json.loads(ruta_bcv.read_text(encoding="utf-8"))
+                tasa_guardada = float(data.get("tasa_bcv", 0))
+                if tasa_guardada > 0 and tasa_guardada != 46.50:
+                    return data
+            except Exception:
+                pass
+
+    # 2. Priorizar snapshot completo del ERP si existe
+    if FULL_DB_SNAPSHOT_FILE.exists():
         try:
-            data = json.loads(BCV_BACKUP_FILE.read_text(encoding="utf-8"))
-            if float(data.get("tasa_bcv", 0)) > 0:
-                return data
+            snap = json.loads(FULL_DB_SNAPSHOT_FILE.read_text(encoding="utf-8"))
+            filas_bcv = snap.get("configuracion_tasa_bcv", [])
+            if filas_bcv and float(filas_bcv[0].get("tasa_bcv", 0)) > 0 and float(filas_bcv[0].get("tasa_bcv", 0)) != 46.50:
+                return filas_bcv[0]
         except Exception:
             pass
+
+    # 3. Priorizar valor configurado en Streamlit Secrets (sobrevive a reinicios de contenedor)
+    tasa_def = None
+    try:
+        for clave_sec in ["TASA_BCV_ACTUAL", "TASA_BCV_INICIAL"]:
+            if clave_sec in st.secrets and float(st.secrets[clave_sec]) > 0:
+                tasa_def = float(st.secrets[clave_sec])
+                break
+    except Exception:
+        pass
+
     ahora = datetime.now()
     return {
-        "tasa_bcv": tasa_def,
+        "tasa_bcv": tasa_def if tasa_def is not None else 46.50,
         "actualizada_en": ahora.strftime("%Y-%m-%d %H:%M:%S"),
         "expira_en": (ahora + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),
         "modificada_por": "gerencia"
@@ -105,10 +184,89 @@ def _leer_tasa_respaldo() -> dict:
 
 
 def _escribir_tasa_respaldo(data: dict):
+    contenido = json.dumps(data, ensure_ascii=False, indent=2)
+    for ruta_bcv in [BCV_BACKUP_FILE, BASE_DIR / "bcv_rate_backup.json"]:
+        try:
+            ruta_bcv.write_text(contenido, encoding="utf-8")
+        except Exception:
+            pass
+
+
+def guardar_snapshot_integral_bd():
+    """Sincroniza WAL de SQLite y respalda todas las tablas de todos los módulos en JSON persistente."""
+    conn = get_connection()
+    cur = conn.cursor()
     try:
-        BCV_BACKUP_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except Exception:
         pass
+    snapshot = {"generado_en": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    for tabla in TABLAS_RESPALDO_INTEGRAL:
+        try:
+            cur.execute(f"SELECT * FROM {tabla}")
+            snapshot[tabla] = [dict(r) for r in cur.fetchall()]
+        except Exception:
+            snapshot[tabla] = []
+    conn.close()
+    try:
+        FULL_DB_SNAPSHOT_FILE.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def restaurar_snapshot_integral_si_vacio():
+    """Restaura clientes nuevos, códigos automáticos, SKUs, movimientos y registros de todos los módulos tras reinicio."""
+    if not FULL_DB_SNAPSHOT_FILE.exists():
+        return
+    try:
+        snapshot = json.loads(FULL_DB_SNAPSHOT_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return
+
+    conn = get_connection()
+    cur = conn.cursor()
+    claves_unicas = {
+        "clientes_cartera": "codigo_cliente",
+        "inventario": "sku",
+        "compras": "codigo_compra",
+        "ventas": "codigo_venta",
+        "preventas": "codigo_preventa",
+        "facturas_emitidas": "numero_factura",
+        "tesoreria": "codigo_recibo",
+        "gastos_costos": "codigo_registro",
+        "registro_ventas_diarias": "codigo_registro",
+        "prospeccion_diaria": "codigo_prospecto",
+    }
+    hubo_cambios = False
+    for tabla, col_clave in claves_unicas.items():
+        registros = snapshot.get(tabla, [])
+        if not registros:
+            continue
+        cur.execute(f"PRAGMA table_info({tabla})")
+        cols_tabla = {r["name"] for r in cur.fetchall()}
+        if not cols_tabla:
+            continue
+        for reg in registros:
+            val_clave = reg.get(col_clave)
+            if not val_clave:
+                continue
+            cur.execute(f"SELECT COUNT(*) FROM {tabla} WHERE {col_clave} = ?", (val_clave,))
+            if cur.fetchone()[0] == 0:
+                cols_ins = [c for c in reg.keys() if c in cols_tabla and c != "id"]
+                placeholders = ", ".join(["?"] * len(cols_ins))
+                cols_sql = ", ".join(cols_ins)
+                cur.execute(
+                    f"INSERT INTO {tabla} ({cols_sql}) VALUES ({placeholders})",
+                    [reg[c] for c in cols_ins]
+                )
+                hubo_cambios = True
+    if hubo_cambios:
+        conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+    conn.close()
 
 
 def asegurar_tabla_tasa_bcv():
@@ -132,9 +290,11 @@ def asegurar_tabla_tasa_bcv():
         modificada_por TEXT NOT NULL
     )
     """)
-    cur.execute("SELECT COUNT(*) FROM configuracion_tasa_bcv WHERE id = 1")
-    if cur.fetchone()[0] == 0:
-        respaldo = _leer_tasa_respaldo()
+    cur.execute("SELECT tasa_bcv, actualizada_en, expira_en, modificada_por FROM configuracion_tasa_bcv WHERE id = 1")
+    row = cur.fetchone()
+    respaldo = _leer_tasa_respaldo()
+
+    if row is None:
         cur.execute(
             """
             INSERT INTO configuracion_tasa_bcv (id, tasa_bcv, actualizada_en, expira_en, modificada_por)
@@ -150,6 +310,17 @@ def asegurar_tabla_tasa_bcv():
             (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
         )
         conn.commit()
+    elif float(row["tasa_bcv"]) == 46.50 and float(respaldo["tasa_bcv"]) != 46.50:
+        # Si SQLite se reinició con 46.50 pero existe una tasa real guardada, restaurarla de inmediato
+        cur.execute(
+            """
+            UPDATE configuracion_tasa_bcv
+            SET tasa_bcv = ?, actualizada_en = ?, expira_en = ?, modificada_por = ?
+            WHERE id = 1
+            """,
+            (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
+        )
+        conn.commit()
     conn.close()
 
 
@@ -161,6 +332,7 @@ def obtener_estado_tasa_bcv() -> dict:
     row = cur.fetchone()
     conn.close()
 
+    # Mantiene siempre el último valor fijado; vencer las 24h NUNCA revierte a 46.50
     tasa = float(row["tasa_bcv"])
     actualizada_dt = datetime.strptime(row["actualizada_en"], "%Y-%m-%d %H:%M:%S")
     expira_dt = datetime.strptime(row["expira_en"], "%Y-%m-%d %H:%M:%S")
@@ -215,6 +387,7 @@ def guardar_tasa_bcv_administrador(nueva_tasa: float, usuario_admin: str):
         "expira_en": exp_str,
         "modificada_por": usuario_admin
     })
+    guardar_snapshot_integral_bd()
 
 
 def respaldar_catalogo_skus_persistente():
@@ -1406,6 +1579,7 @@ def asegurar_esquema_finanzas_robusto():
 
 
 asegurar_esquema_finanzas_robusto()
+restaurar_snapshot_integral_si_vacio()
 
 
 def emitir_factura_atomica(
@@ -2144,14 +2318,7 @@ if st.session_state.usuario is None:
                 else:
                     st.error("Credenciales inválidas. Verifique su usuario y clave asignada.")
 
-        with st.expander("Ver Claves de Acceso de Prueba por Unidad"):
-            st.markdown("""
-            * **Gerencia / Contraloría Social (Administrador):** `gerencia` | `Admin2026*`
-            * **Unidad de Almacén e Inventario:** `almacen` | `Almacen2026*`
-            * **Unidad de Compras y Abastecimiento:** `compras` | `Compras2026*`
-            * **Unidad Financiera y Tesorería:** `finanzas` | `Finanzas2026*`
-            * **Unidad de Despacho y Ventas:** `ventas` | `Ventas2026*`
-            """)
+
     st.stop()
 
 # ==============================================================================
@@ -2205,17 +2372,49 @@ with st.sidebar:
 
     st.markdown("---")
 
-    opciones_menu = ["Panel Ejecutivo y Contraloría"]
-    if rol in ["ADMIN", "ALMACEN"]:
-        opciones_menu.append("1. Almacén, Recepción e Inventario")
-    if rol in ["ADMIN", "COMPRAS"]:
-        opciones_menu.append("2. Compras y Acopio Agrícola")
-    if rol in ["ADMIN", "FINANZAS"]:
-        opciones_menu.append("3. Finanzas, Facturación y Tesorería")
-    if rol in ["ADMIN", "VENTAS"]:
-        opciones_menu.append("4. Despacho, Comercialización y Ventas")
+    opciones_menu = []
+    if rol == "ADMIN":
+        opciones_menu = [
+            "Panel Ejecutivo y Contraloría",
+            "1. Almacén, Recepción e Inventario",
+            "2. Compras y Acopio Agrícola",
+            "3. Finanzas, Facturación y Tesorería",
+            "4. Despacho, Comercialización y Ventas",
+        ]
+    elif rol == "ALMACEN":
+        opciones_menu = ["1. Almacén, Recepción e Inventario"]
+    elif rol == "COMPRAS":
+        opciones_menu = ["2. Compras y Acopio Agrícola"]
+    elif rol == "FINANZAS":
+        opciones_menu = ["3. Finanzas, Facturación y Tesorería"]
+    elif rol == "VENTAS":
+        opciones_menu = ["4. Despacho, Comercialización y Ventas"]
+    else:
+        st.error("Su usuario no tiene una unidad operativa autorizada asignada.")
+        st.stop()
 
-    modulo_activo = st.radio("Módulos del Sistema", opciones_menu)
+    modulo_activo = st.radio("Módulo Autorizado", opciones_menu)
+
+    if es_admin:
+        st.markdown("---")
+        with st.expander("Respaldo Integral de Bases de Datos"):
+            if FULL_DB_SNAPSHOT_FILE.exists():
+                st.download_button(
+                    "Descargar Respaldo Completo (.json)",
+                    data=FULL_DB_SNAPSHOT_FILE.read_bytes(),
+                    file_name=f"respaldo_erp_guerreros_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+            archivo_restaurar = st.file_uploader("Restaurar Respaldo (.json)", type=["json"], key="uploader_respaldo_erp")
+            if archivo_restaurar is not None:
+                try:
+                    FULL_DB_SNAPSHOT_FILE.write_bytes(archivo_restaurar.getvalue())
+                    restaurar_snapshot_integral_si_vacio()
+                    st.success("Base de datos restaurada correctamente.")
+                    st.rerun()
+                except Exception as ex:
+                    st.error(f"Error al restaurar respaldo: {ex}")
 
     st.markdown("---")
     if st.button("Cerrar Sesión", use_container_width=True):
