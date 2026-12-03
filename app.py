@@ -360,8 +360,11 @@ def inicializar_sistema_pg():
         conn.close()
 
 
-inicializar_sistema_pg()
-
+try:
+    inicializar_sistema_pg()
+except Exception as exc:
+    st.error(f"No se pudo inicializar la conexión con la base de datos: {exc}")
+    st.info("Revisa en Manage app -> Settings -> Secrets que [supabase] tenga db_url con tus datos reales y que el proyecto en Supabase esté activo.")
 
 # ==============================================================================
 # FUNCIONES DE TASA BCV, AUDITORÍA Y REGLAS DE NEGOCIO (POSTGRESQL)
