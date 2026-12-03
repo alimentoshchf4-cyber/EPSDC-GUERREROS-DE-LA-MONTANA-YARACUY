@@ -7,428 +7,41 @@ from datetime import datetime, timedelta
 import streamlit as st
 import pandas as pd
 
-import hashlib
-import psycopg2
-import psycopg2.extras
-
-try:
-    from pdf_generator import generar_pdf_comprobante as _external_pdf_generator
-except Exception:
-    _external_pdf_generator = None
-
-
-def generar_pdf_comprobante(
-    titulo_documento: str,
-    codigo_documento: str,
-    unidad_emisora: str,
-    datos_generales: dict,
-    columnas_tabla: list,
-    filas_tabla: list,
-    totales: dict | None = None,
-    observaciones: str = "",
-    firmas: tuple = ("Responsable", "Conformidad", "Control"),
-) -> bytes:
-    if _external_pdf_generator is not None:
-        try:
-            return _external_pdf_generator(
-                titulo_documento=titulo_documento,
-                codigo_documento=codigo_documento,
-                unidad_emisora=unidad_emisora,
-                datos_generales=datos_generales,
-                columnas_tabla=columnas_tabla,
-                filas_tabla=filas_tabla,
-                totales=totales,
-                observaciones=observaciones,
-                firmas=firmas,
-            )
-        except Exception:
-            pass
-
-    # Generador PDF nativo ligero (sin dependencias externas obligatorias)
-    lineas = [
-        f"EPSDC GUERREROS DE LA MONTANA DE YARACUY - RIF: J-507789474",
-        f"{titulo_documento} | Codigo: {codigo_documento}",
-        f"Unidad: {unidad_emisora}",
-        "-" * 72,
-    ]
-    for k, v in (datos_generales or {}).items():
-        lineas.append(f"{k}: {v}")
-    lineas.append("-" * 72)
-    lineas.append(" | ".join(str(c) for c in (columnas_tabla or [])))
-    for fila in (filas_tabla or []):
-        lineas.append(" | ".join(str(x) for x in fila))
-    if totales:
-        lineas.append("-" * 72)
-        for tk, tv in totales.items():
-            lineas.append(f"{tk} {tv}")
-    if observaciones:
-        lineas.append("-" * 72)
-        lineas.append(f"Observaciones: {observaciones}")
-    lineas.append("-" * 72)
-    lineas.append("Firmas: " + " / ".join(str(f) for f in (firmas or ())))
-
-    def _esc_pdf(txt: str) -> str:
-        clean = "".join(ch if 32 <= ord(ch) < 127 else "%s" for ch in str(txt))
-        return clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-
-    ops = ["BT", "/F1 9 Tf", "40 750 Td", "13 TL"]
-    for idx, ln in enumerate(lineas[:52]):
-        esc = _esc_pdf(ln[:95])
-        if idx == 0:
-            ops.append(f"({esc}) Tj")
-        else:
-            ops.append(f"T* ({esc}) Tj")
-    ops.append("ET")
-    stream_bytes = ("\n".join(ops)).encode("latin-1", errors="replace")
-
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-        f"4 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("latin-1") + stream_bytes + b"\nendstream\nendobj\n",
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    ]
-
-    pdf_out = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for obj in objects:
-        offsets.append(len(pdf_out))
-        pdf_out.extend(obj)
-    xref_pos = len(pdf_out)
-    pdf_out.extend(f"xref\n0 {len(offsets)}\n".encode("latin-1"))
-    pdf_out.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        pdf_out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
-    pdf_out.extend(
-        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
-    )
-    return bytes(pdf_out)
-
-
-def _get_pg_raw_connection():
-    if "postgres" not in st.secrets:
-        raise RuntimeError(
-            "Falta la seccion [postgres] en st.secrets. Configure host, port, dbname, user, password y sslmode en Streamlit Secrets."
-        )
-    cfg = st.secrets["postgres"]
-    conn = psycopg2.connect(
-        host=cfg["host"],
-        port=int(cfg.get("port", 6543)),
-        dbname=cfg.get("dbname", "postgres"),
-        user=cfg["user"],
-        password=cfg["password"],
-        sslmode=cfg.get("sslmode", "require"),
-        cursor_factory=psycopg2.extras.RealDictCursor,
-    )
-    with conn.cursor() as cur:
-        cur.execute("SET search_path TO gestion, public;")
-    conn.commit()
-    return conn
+from database import init_db, autenticar_usuario, get_connection as _raw_get_connection, query_df, generar_codigo
 
 
 class _PersistentConnProxy:
-    """Envoltorio sobre PostgreSQL (Supabase esquema gestion) con respaldo snapshot JSON."""
-
+    """Envoltorio transparente sobre SQLite que garantiza WAL checkpoint y respaldo JSON integral en cada commit."""
     def __init__(self, real_conn):
         self._conn = real_conn
-
-    def execute(self, sql: str, params=None):
-        sql_pg = _adapt_sql_for_pg(sql)
-        cur = self._conn.cursor()
-        if params is not None:
-            cur.execute(sql_pg, params)
-        else:
-            cur.execute(sql_pg)
-        return cur
-
-    def executemany(self, sql: str, seq_of_params):
-        sql_pg = _adapt_sql_for_pg(sql)
-        cur = self._conn.cursor()
-        cur.executemany(sql_pg, seq_of_params)
-        return cur
-
-    def cursor(self):
-        return self._conn.cursor()
 
     def commit(self):
         self._conn.commit()
         try:
-            _cached_query_df.clear()
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
         try:
             if "FULL_DB_SNAPSHOT_FILE" in globals():
                 snapshot = {"generado_en": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-                with self._conn.cursor() as cur:
-                    for tabla in TABLAS_RESPALDO_INTEGRAL:
-                        try:
-                            cur.execute(f"SELECT * FROM gestion.{tabla}")
-                            snapshot[tabla] = [dict(r) for r in cur.fetchall()]
-                        except Exception:
-                            self._conn.rollback()
-                            with self._conn.cursor() as c2:
-                                c2.execute("SET search_path TO gestion, public;")
-                            snapshot[tabla] = []
-                FULL_DB_SNAPSHOT_FILE.write_text(
-                    json.dumps(snapshot, ensure_ascii=False, indent=2, default=str),
-                    encoding="utf-8",
-                )
+                cur = self._conn.cursor()
+                for tabla in TABLAS_RESPALDO_INTEGRAL:
+                    try:
+                        cur.execute(f"SELECT * FROM {tabla}")
+                        snapshot[tabla] = [dict(r) for r in cur.fetchall()]
+                    except Exception:
+                        snapshot[tabla] = []
+                FULL_DB_SNAPSHOT_FILE.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
-
-    def rollback(self):
-        self._conn.rollback()
-
-    def close(self):
-        self._conn.close()
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
 
 
-def _adapt_sql_for_pg(sql: str) -> str:
-    s = sql.strip()
-    if s.upper() == "BEGIN IMMEDIATE":
-        return "BEGIN"
-    if s.upper().startswith("PRAGMA "):
-        return "SELECT 1"
-    s = s.replace("%s", "%s")
-    s = re.sub(r"\bMAX\s*\(\s*0\.0\s*,", "GREATEST(0.0,", s, flags=re.IGNORECASE)
-    return s
-
-
 def get_connection():
-    return _PersistentConnProxy(_get_pg_raw_connection())
-
-
-@st.cache_data(ttl=15)
-def _cached_query_df(sql_pg: str, params_tuple: tuple) -> pd.DataFrame:
-    conn = _get_pg_raw_connection()
-    try:
-        with conn.cursor() as cur:
-            if params_tuple:
-                cur.execute(sql_pg, params_tuple)
-            else:
-                cur.execute(sql_pg)
-            rows = cur.fetchall()
-        if not rows:
-            return pd.DataFrame()
-        df = pd.DataFrame([dict(r) for r in rows])
-        return df
-    finally:
-        conn.close()
-
-
-def query_df(sql: str, params=()) -> pd.DataFrame:
-    sql_pg = _adapt_sql_for_pg(sql)
-    params_tuple = tuple(params) if params else ()
-    return _cached_query_df(sql_pg, params_tuple)
-
-
-def generar_codigo(prefijo: str, tabla: str) -> str:
-    hoy = datetime.now().strftime("%Y%m%d")
-    base = f"{prefijo}-{hoy}-"
-    conn = _get_pg_raw_connection()
-    try:
-        col_map = {
-            "movimientos_almacen": "codigo_doc",
-            "compras": "codigo_compra",
-            "ventas": "codigo_venta",
-            "tesoreria": "codigo_recibo",
-            "preventas": "codigo_preventa",
-            "facturas_emitidas": "numero_factura",
-            "compromisos_cxp": "codigo_cxp",
-            "gastos_costos": "codigo_registro",
-            "registro_ventas_diarias": "codigo_registro",
-            "prospeccion_diaria": "codigo_prospecto",
-            "inventario": "sku",
-        }
-        col = col_map.get(tabla, "id")
-        with conn.cursor() as cur:
-            if col == "id":
-                cur.execute(f"SELECT COALESCE(MAX(id), 0) + 1 AS nxt FROM gestion.{tabla}")
-                nxt = int(cur.fetchone()["nxt"])
-            else:
-                cur.execute(f"SELECT {col} AS cod FROM gestion.{tabla} WHERE {col} LIKE %s", (f"{base}%",))
-                max_n = 0
-                for r in cur.fetchall():
-                    val = str(r["cod"] or "")
-                    m = re.search(r"-(\d+)$", val)
-                    if m:
-                        max_n = max(max_n, int(m.group(1)))
-                nxt = max_n + 1
-        return f"{base}{nxt:04d}"
-    except Exception:
-        conn.rollback()
-        return f"{base}{datetime.now().strftime('%H%M%S')}"
-    finally:
-        conn.close()
-
-
-def init_db():
-    conn = _get_pg_raw_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("CREATE SCHEMA IF NOT EXISTS gestion;")
-            cur.execute("SET search_path TO gestion, public;")
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.usuarios (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    nombre_completo TEXT NOT NULL,
-                    unidad TEXT NOT NULL,
-                    cargo TEXT NOT NULL,
-                    rol TEXT NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.inventario (
-                    id SERIAL PRIMARY KEY,
-                    sku TEXT UNIQUE NOT NULL,
-                    nombre TEXT NOT NULL,
-                    categoria TEXT NOT NULL,
-                    unidad_medida TEXT NOT NULL,
-                    stock_actual DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    stock_minimo DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    costo_unitario_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    precio_detal_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    precio_mayor_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    ubicacion_bodega TEXT DEFAULT 'Almacén Principal Nirgua'
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.movimientos_almacen (
-                    id SERIAL PRIMARY KEY,
-                    codigo_doc TEXT UNIQUE NOT NULL,
-                    fecha TEXT NOT NULL,
-                    tipo_movimiento TEXT NOT NULL,
-                    sku TEXT NOT NULL,
-                    cantidad DOUBLE PRECISION NOT NULL,
-                    lote TEXT,
-                    origen_destino TEXT,
-                    responsable TEXT NOT NULL,
-                    observaciones TEXT
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.compras (
-                    id SERIAL PRIMARY KEY,
-                    codigo_compra TEXT UNIQUE NOT NULL,
-                    fecha TEXT NOT NULL,
-                    proveedor_productor TEXT NOT NULL,
-                    cedula_rif TEXT NOT NULL,
-                    municipio_estado TEXT,
-                    tipo_adquisicion TEXT NOT NULL,
-                    sku TEXT NOT NULL,
-                    cantidad DOUBLE PRECISION NOT NULL,
-                    costo_unitario_usd DOUBLE PRECISION NOT NULL,
-                    total_usd DOUBLE PRECISION NOT NULL,
-                    tasa_bcv DOUBLE PRECISION NOT NULL,
-                    total_bs DOUBLE PRECISION NOT NULL,
-                    estado_pago TEXT NOT NULL,
-                    observaciones TEXT,
-                    responsable TEXT NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.ventas (
-                    id SERIAL PRIMARY KEY,
-                    codigo_venta TEXT UNIQUE NOT NULL,
-                    fecha TEXT NOT NULL,
-                    cliente_comercio TEXT NOT NULL,
-                    rif_cedula TEXT NOT NULL,
-                    territorio TEXT NOT NULL,
-                    municipio TEXT NOT NULL,
-                    promotor TEXT NOT NULL,
-                    escala_precio TEXT NOT NULL,
-                    sku TEXT NOT NULL,
-                    cantidad DOUBLE PRECISION NOT NULL,
-                    precio_unitario_usd DOUBLE PRECISION NOT NULL,
-                    total_usd DOUBLE PRECISION NOT NULL,
-                    tasa_bcv DOUBLE PRECISION NOT NULL,
-                    total_bs DOUBLE PRECISION NOT NULL,
-                    condicion_pago TEXT NOT NULL,
-                    estado_despacho TEXT NOT NULL,
-                    estado_cobro TEXT NOT NULL,
-                    responsable TEXT NOT NULL
-                )
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS gestion.tesoreria (
-                    id SERIAL PRIMARY KEY,
-                    codigo_recibo TEXT UNIQUE NOT NULL,
-                    fecha TEXT NOT NULL,
-                    tipo_operacion TEXT NOT NULL,
-                    concepto TEXT NOT NULL,
-                    doc_asociado TEXT,
-                    tercero TEXT NOT NULL,
-                    metodo_pago TEXT NOT NULL,
-                    referencia TEXT,
-                    monto_usd DOUBLE PRECISION NOT NULL,
-                    tasa_bcv DOUBLE PRECISION NOT NULL,
-                    monto_bs DOUBLE PRECISION NOT NULL,
-                    responsable TEXT NOT NULL
-                )
-            """)
-
-            def _h(p: str) -> str:
-                return hashlib.sha256(p.encode("utf-8")).hexdigest()
-
-            usuarios_base = [
-                ("gerencia", _h("gerencia2026"), "Dirección General EPSDC", "Gerencia y Contraloría", "Director General", "ADMIN"),
-                ("almacen", _h("almacen2026"), "Coordinación de Almacén", "Almacén y Custodia", "Jefe de Almacén", "ALMACEN"),
-                ("compras", _h("compras2026"), "Coordinación de Compras", "Compras y Acopio", "Analista de Compras", "COMPRAS"),
-                ("finanzas", _h("finanzas2026"), "Coordinación de Finanzas", "Finanzas y Tesorería", "Administrador Financiero", "FINANZAS"),
-                ("ventas", _h("ventas2026"), "Coordinación Comercial", "Comercialización y Ventas", "Supervisor Comercial", "VENTAS"),
-            ]
-            for u in usuarios_base:
-                cur.execute(
-                    """
-                    INSERT INTO gestion.usuarios (username, password_hash, nombre_completo, unidad, cargo, rol)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (username) DO NOTHING
-                    """,
-                    u,
-                )
-
-            cur.execute("SELECT COUNT(*) AS cnt FROM gestion.inventario")
-            if int(cur.fetchone()["cnt"]) == 0:
-                skus_base = [
-                    ("CAF-MOL-4KG", "Café Molido Por Tu Café Bulto 4kg", "Producto Terminado - Café", "Bulto", 120.0, 20.0, 28.0, 36.0, 34.0, "Almacén Principal Nirgua"),
-                    ("CAF-MOL-6KG", "Café Molido Por Tu Café Bulto 6kg", "Producto Terminado - Café", "Bulto", 100.0, 20.0, 40.0, 52.0, 49.0, "Almacén Principal Nirgua"),
-                    ("CAF-GRN-QQ", "Café Verde en Pergamino / Oro Quintal", "Materia Prima Agrícola", "Quintal", 50.0, 10.0, 95.0, 120.0, 112.0, "Centro de Acopio Yaracuy"),
-                ]
-                for s in skus_base:
-                    cur.execute(
-                        """
-                        INSERT INTO gestion.inventario
-                        (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
-                         costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (sku) DO NOTHING
-                        """,
-                        s,
-                    )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def autenticar_usuario(username: str, password: str):
-    u = (username or "").strip().lower()
-    p_hash = hashlib.sha256((password or "").encode("utf-8")).hexdigest()
-    conn = _get_pg_raw_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT username, nombre_completo, unidad, cargo, rol FROM gestion.usuarios WHERE LOWER(username) = %s AND password_hash = %s",
-                (u, p_hash),
-            )
-            row = cur.fetchone()
-            return dict(row) if row else None
-    finally:
-        conn.close()
+    return _PersistentConnProxy(_raw_get_connection())
+from pdf_generator import generar_pdf_comprobante
 
 st.set_page_config(
     page_title="ERP EPSDC Guerreros de la Montaña",
@@ -583,6 +196,10 @@ def guardar_snapshot_integral_bd():
     """Sincroniza WAL de SQLite y respalda todas las tablas de todos los módulos en JSON persistente."""
     conn = get_connection()
     cur = conn.cursor()
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
     snapshot = {"generado_en": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     for tabla in TABLAS_RESPALDO_INTEGRAL:
         try:
@@ -625,25 +242,18 @@ def restaurar_snapshot_integral_si_vacio():
         registros = snapshot.get(tabla, [])
         if not registros:
             continue
-        cur.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'gestion' AND table_name = %s
-            """,
-            (tabla,),
-        )
-        cols_tabla = {r["column_name"] for r in cur.fetchall()}
+        cur.execute(f"PRAGMA table_info({tabla})")
+        cols_tabla = {r["name"] for r in cur.fetchall()}
         if not cols_tabla:
             continue
         for reg in registros:
             val_clave = reg.get(col_clave)
             if not val_clave:
                 continue
-            cur.execute(f"SELECT COUNT(*) FROM {tabla} WHERE {col_clave} = %s", (val_clave,))
+            cur.execute(f"SELECT COUNT(*) FROM {tabla} WHERE {col_clave} = ?", (val_clave,))
             if cur.fetchone()[0] == 0:
                 cols_ins = [c for c in reg.keys() if c in cols_tabla and c != "id"]
-                placeholders = ", ".join(["%s"] * len(cols_ins))
+                placeholders = ", ".join(["?"] * len(cols_ins))
                 cols_sql = ", ".join(cols_ins)
                 cur.execute(
                     f"INSERT INTO {tabla} ({cols_sql}) VALUES ({placeholders})",
@@ -652,6 +262,10 @@ def restaurar_snapshot_integral_si_vacio():
                 hubo_cambios = True
     if hubo_cambios:
         conn.commit()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
     conn.close()
 
 
@@ -661,7 +275,7 @@ def asegurar_tabla_tasa_bcv():
     cur.execute("""
     CREATE TABLE IF NOT EXISTS configuracion_tasa_bcv (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        tasa_bcv DOUBLE PRECISION NOT NULL,
+        tasa_bcv REAL NOT NULL,
         actualizada_en TEXT NOT NULL,
         expira_en TEXT NOT NULL,
         modificada_por TEXT NOT NULL
@@ -669,8 +283,8 @@ def asegurar_tabla_tasa_bcv():
     """)
     cur.execute("""
     CREATE TABLE IF NOT EXISTS historial_tasa_bcv (
-        id SERIAL PRIMARY KEY,
-        tasa_bcv DOUBLE PRECISION NOT NULL,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tasa_bcv REAL NOT NULL,
         actualizada_en TEXT NOT NULL,
         expira_en TEXT NOT NULL,
         modificada_por TEXT NOT NULL
@@ -684,14 +298,14 @@ def asegurar_tabla_tasa_bcv():
         cur.execute(
             """
             INSERT INTO configuracion_tasa_bcv (id, tasa_bcv, actualizada_en, expira_en, modificada_por)
-            VALUES (1, %s, %s, %s, %s)
+            VALUES (1, ?, ?, ?, ?)
             """,
             (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
         )
         cur.execute(
             """
             INSERT INTO historial_tasa_bcv (tasa_bcv, actualizada_en, expira_en, modificada_por)
-            VALUES (%s, %s, %s, %s)
+            VALUES (?, ?, ?, ?)
             """,
             (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
         )
@@ -701,7 +315,7 @@ def asegurar_tabla_tasa_bcv():
         cur.execute(
             """
             UPDATE configuracion_tasa_bcv
-            SET tasa_bcv = %s, actualizada_en = %s, expira_en = %s, modificada_por = %s
+            SET tasa_bcv = ?, actualizada_en = ?, expira_en = ?, modificada_por = ?
             WHERE id = 1
             """,
             (float(respaldo["tasa_bcv"]), respaldo["actualizada_en"], respaldo["expira_en"], respaldo["modificada_por"])
@@ -749,7 +363,7 @@ def guardar_tasa_bcv_administrador(nueva_tasa: float, usuario_admin: str):
     cur.execute(
         """
         UPDATE configuracion_tasa_bcv
-        SET tasa_bcv = %s, actualizada_en = %s, expira_en = %s, modificada_por = %s
+        SET tasa_bcv = ?, actualizada_en = ?, expira_en = ?, modificada_por = ?
         WHERE id = 1
         """,
         (float(nueva_tasa), act_str, exp_str, usuario_admin)
@@ -757,11 +371,15 @@ def guardar_tasa_bcv_administrador(nueva_tasa: float, usuario_admin: str):
     cur.execute(
         """
         INSERT INTO historial_tasa_bcv (tasa_bcv, actualizada_en, expira_en, modificada_por)
-        VALUES (%s, %s, %s, %s)
+        VALUES (?, ?, ?, ?)
         """,
         (float(nueva_tasa), act_str, exp_str, usuario_admin)
     )
     conn.commit()
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        pass
     conn.close()
     _escribir_tasa_respaldo({
         "tasa_bcv": float(nueva_tasa),
@@ -801,14 +419,14 @@ def restaurar_skus_faltantes_desde_respaldo():
     cur = conn.cursor()
     restaurados = 0
     for item in filas:
-        cur.execute("SELECT COUNT(*) FROM inventario WHERE sku = %s", (item["sku"],))
+        cur.execute("SELECT COUNT(*) FROM inventario WHERE sku = ?", (item["sku"],))
         if cur.fetchone()[0] == 0:
             cur.execute(
                 """
                 INSERT INTO inventario
                 (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
                  costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item["sku"], item["nombre"], item["categoria"], item["unidad_medida"],
@@ -826,9 +444,14 @@ def restaurar_skus_faltantes_desde_respaldo():
 def asegurar_columnas_inventario():
     conn = get_connection()
     cur = conn.cursor()
-    cur.execute("ALTER TABLE gestion.inventario ADD COLUMN IF NOT EXISTS ubicacion_bodega TEXT DEFAULT 'Almacén Principal Nirgua'")
-    cur.execute("ALTER TABLE gestion.inventario ADD COLUMN IF NOT EXISTS precio_detal_usd DOUBLE PRECISION NOT NULL DEFAULT 0")
-    cur.execute("ALTER TABLE gestion.inventario ADD COLUMN IF NOT EXISTS precio_mayor_usd DOUBLE PRECISION NOT NULL DEFAULT 0")
+    cur.execute("PRAGMA table_info(inventario)")
+    cols = {row["name"] for row in cur.fetchall()}
+    if "ubicacion_bodega" not in cols:
+        cur.execute("ALTER TABLE inventario ADD COLUMN ubicacion_bodega TEXT DEFAULT 'Almacén Principal Nirgua'")
+    if "precio_detal_usd" not in cols:
+        cur.execute("ALTER TABLE inventario ADD COLUMN precio_detal_usd REAL NOT NULL DEFAULT 0")
+    if "precio_mayor_usd" not in cols:
+        cur.execute("ALTER TABLE inventario ADD COLUMN precio_mayor_usd REAL NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
     restaurar_skus_faltantes_desde_respaldo()
@@ -840,7 +463,7 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS clientes_cartera (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_cliente TEXT UNIQUE NOT NULL,
         nombre_comercio TEXT NOT NULL,
         rif_cedula TEXT NOT NULL,
@@ -852,9 +475,9 @@ def asegurar_esquema_comercial_extendido():
         segmento TEXT DEFAULT 'Bodega / Abasto',
         vendedor_asignado TEXT NOT NULL,
         estado_cliente TEXT DEFAULT 'Activo',
-        limite_credito_usd DOUBLE PRECISION DEFAULT 0.0,
+        limite_credito_usd REAL DEFAULT 0.0,
         dias_credito INTEGER DEFAULT 0,
-        saldo_pendiente_usd DOUBLE PRECISION DEFAULT 0.0,
+        saldo_pendiente_usd REAL DEFAULT 0.0,
         fecha_ultima_compra TEXT DEFAULT '',
         observaciones TEXT DEFAULT '',
         creado_en TEXT NOT NULL,
@@ -864,7 +487,7 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS preventas (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_preventa TEXT UNIQUE NOT NULL,
         fecha TEXT NOT NULL,
         cliente_id INTEGER,
@@ -876,21 +499,21 @@ def asegurar_esquema_comercial_extendido():
         municipio TEXT NOT NULL,
         almacen_origen TEXT NOT NULL,
         moneda TEXT DEFAULT 'USD',
-        tasa_bcv DOUBLE PRECISION NOT NULL,
+        tasa_bcv REAL NOT NULL,
         condicion_pago TEXT NOT NULL,
         escala_precio TEXT NOT NULL,
         sku TEXT NOT NULL,
         producto_nombre TEXT NOT NULL,
-        cantidad DOUBLE PRECISION NOT NULL,
-        precio_unitario_usd DOUBLE PRECISION NOT NULL,
-        descuento_pct DOUBLE PRECISION DEFAULT 0.0,
-        impuesto_pct DOUBLE PRECISION DEFAULT 0.0,
-        subtotal_usd DOUBLE PRECISION NOT NULL,
-        descuento_usd DOUBLE PRECISION NOT NULL,
-        impuesto_usd DOUBLE PRECISION NOT NULL,
-        total_usd DOUBLE PRECISION NOT NULL,
-        total_bs DOUBLE PRECISION NOT NULL,
-        stock_reservado DOUBLE PRECISION DEFAULT 0.0,
+        cantidad REAL NOT NULL,
+        precio_unitario_usd REAL NOT NULL,
+        descuento_pct REAL DEFAULT 0.0,
+        impuesto_pct REAL DEFAULT 0.0,
+        subtotal_usd REAL NOT NULL,
+        descuento_usd REAL NOT NULL,
+        impuesto_usd REAL NOT NULL,
+        total_usd REAL NOT NULL,
+        total_bs REAL NOT NULL,
+        stock_reservado REAL DEFAULT 0.0,
         estado_preventa TEXT NOT NULL,
         requiere_aprobacion INTEGER DEFAULT 0,
         aprobado_por TEXT DEFAULT '',
@@ -903,7 +526,7 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS historial_preventas (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_preventa TEXT NOT NULL,
         estado_anterior TEXT NOT NULL,
         estado_nuevo TEXT NOT NULL,
@@ -916,7 +539,7 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS bitacora_cartera (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_cliente TEXT NOT NULL,
         cliente_nombre TEXT NOT NULL,
         tipo_evento TEXT NOT NULL,
@@ -929,10 +552,10 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS metas_comerciales (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         periodo TEXT NOT NULL,
-        meta_diaria_usd DOUBLE PRECISION NOT NULL,
-        meta_mensual_usd DOUBLE PRECISION NOT NULL,
+        meta_diaria_usd REAL NOT NULL,
+        meta_mensual_usd REAL NOT NULL,
         dias_habiles_mes INTEGER NOT NULL,
         actualizado_por TEXT NOT NULL,
         fecha TEXT NOT NULL
@@ -941,7 +564,7 @@ def asegurar_esquema_comercial_extendido():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS auditoria_comercial (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         fecha TEXT NOT NULL,
         usuario TEXT NOT NULL,
         rol TEXT NOT NULL,
@@ -958,7 +581,7 @@ def asegurar_esquema_comercial_extendido():
             """
             INSERT INTO metas_comerciales
             (periodo, meta_diaria_usd, meta_mensual_usd, dias_habiles_mes, actualizado_por, fecha)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (datetime.now().strftime("%Y-%m"), 500.0, 11000.0, 22, "gerencia", datetime.now().strftime("%Y-%m-%d %H:%M"))
         )
@@ -977,7 +600,7 @@ def asegurar_esquema_comercial_extendido():
             (codigo_cliente, nombre_comercio, rif_cedula, telefono, direccion, territorio, municipio,
              geolocalizacion, segmento, vendedor_asignado, estado_cliente, limite_credito_usd,
              dias_credito, saldo_pendiente_usd, fecha_ultima_compra, observaciones, creado_en, actualizado_en)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             clientes_semilla
         )
@@ -1009,17 +632,17 @@ def asegurar_esquema_metas_y_comisiones():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS metas_circuitos_diarias (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         promotor TEXT NOT NULL,
         circuito TEXT UNIQUE NOT NULL,
         segmento_principal TEXT NOT NULL,
         meta_bultos_4kg INTEGER NOT NULL DEFAULT 20,
         meta_bultos_6kg INTEGER NOT NULL DEFAULT 20,
         meta_prospeccion_dia INTEGER NOT NULL DEFAULT 3,
-        precio_bodega_usd DOUBLE PRECISION NOT NULL DEFAULT 11.30,
-        precio_supermercado_usd DOUBLE PRECISION NOT NULL DEFAULT 11.20,
-        precio_mayorista_usd DOUBLE PRECISION NOT NULL DEFAULT 11.00,
-        comision_pct DOUBLE PRECISION NOT NULL DEFAULT 2.0,
+        precio_bodega_usd REAL NOT NULL DEFAULT 11.30,
+        precio_supermercado_usd REAL NOT NULL DEFAULT 11.20,
+        precio_mayorista_usd REAL NOT NULL DEFAULT 11.00,
+        comision_pct REAL NOT NULL DEFAULT 2.0,
         dias_habiles_mes INTEGER NOT NULL DEFAULT 22,
         actualizado_en TEXT NOT NULL
     )
@@ -1027,7 +650,7 @@ def asegurar_esquema_metas_y_comisiones():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS registro_ventas_diarias (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_registro TEXT UNIQUE NOT NULL,
         fecha TEXT NOT NULL,
         promotor TEXT NOT NULL,
@@ -1036,24 +659,24 @@ def asegurar_esquema_metas_y_comisiones():
         cliente_nombre TEXT NOT NULL,
         rif_cliente TEXT DEFAULT '',
         segmento_venta TEXT NOT NULL,
-        precio_unitario_usd DOUBLE PRECISION NOT NULL,
-        bultos_prev_4kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        bultos_prev_6kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        total_bultos_prev DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        bultos_vendidos_4kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        bultos_vendidos_6kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        ventas_efectivas_kg DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        kilos_cobrados DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        precio_unitario_usd REAL NOT NULL,
+        bultos_prev_4kg REAL NOT NULL DEFAULT 0.0,
+        bultos_prev_6kg REAL NOT NULL DEFAULT 0.0,
+        total_bultos_prev REAL NOT NULL DEFAULT 0.0,
+        bultos_vendidos_4kg REAL NOT NULL DEFAULT 0.0,
+        bultos_vendidos_6kg REAL NOT NULL DEFAULT 0.0,
+        ventas_efectivas_kg REAL NOT NULL DEFAULT 0.0,
+        kilos_cobrados REAL NOT NULL DEFAULT 0.0,
         clientes_nuevos_captados INTEGER NOT NULL DEFAULT 0,
         meta_prosp_dia INTEGER NOT NULL DEFAULT 3,
-        cumplimiento_prosp_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        ventas_totales_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        tasa_bcv DOUBLE PRECISION NOT NULL DEFAULT 46.50,
-        ventas_totales_bs DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        comision_pct DOUBLE PRECISION NOT NULL DEFAULT 2.0,
-        comision_ventas_ref_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        comision_kilos_cobrados_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        comision_total_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        cumplimiento_prosp_pct REAL NOT NULL DEFAULT 0.0,
+        ventas_totales_usd REAL NOT NULL DEFAULT 0.0,
+        tasa_bcv REAL NOT NULL DEFAULT 46.50,
+        ventas_totales_bs REAL NOT NULL DEFAULT 0.0,
+        comision_pct REAL NOT NULL DEFAULT 2.0,
+        comision_ventas_ref_usd REAL NOT NULL DEFAULT 0.0,
+        comision_kilos_cobrados_usd REAL NOT NULL DEFAULT 0.0,
+        comision_total_usd REAL NOT NULL DEFAULT 0.0,
         estado_cobro TEXT NOT NULL DEFAULT 'Cobrado',
         observaciones TEXT DEFAULT '',
         registrado_por TEXT NOT NULL
@@ -1062,7 +685,7 @@ def asegurar_esquema_metas_y_comisiones():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS prospeccion_diaria (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_prospecto TEXT UNIQUE NOT NULL,
         fecha TEXT NOT NULL,
         promotor TEXT NOT NULL,
@@ -1072,7 +695,7 @@ def asegurar_esquema_metas_y_comisiones():
         rif_cedula TEXT NOT NULL,
         telefono TEXT NOT NULL,
         segmento TEXT NOT NULL,
-        potencial_kg_semana DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        potencial_kg_semana REAL NOT NULL DEFAULT 0.0,
         estatus_prospeccion TEXT NOT NULL DEFAULT 'Captado / Prospecto',
         convertido_a_cliente INTEGER NOT NULL DEFAULT 0,
         codigo_cliente_vinculado TEXT DEFAULT '',
@@ -1081,8 +704,12 @@ def asegurar_esquema_metas_y_comisiones():
     )
     """)
 
-    cur.execute("ALTER TABLE gestion.clientes_cartera ADD COLUMN IF NOT EXISTS circuito TEXT DEFAULT 'Circuito 1'")
-    cur.execute("ALTER TABLE gestion.clientes_cartera ADD COLUMN IF NOT EXISTS es_prospecto_captado INTEGER DEFAULT 0")
+    cur.execute("PRAGMA table_info(clientes_cartera)")
+    cols_cli = {r["name"] for r in cur.fetchall()}
+    if "circuito" not in cols_cli:
+        cur.execute("ALTER TABLE clientes_cartera ADD COLUMN circuito TEXT DEFAULT 'Circuito 1'")
+    if "es_prospecto_captado" not in cols_cli:
+        cur.execute("ALTER TABLE clientes_cartera ADD COLUMN es_prospecto_captado INTEGER DEFAULT 0")
 
     cur.execute("SELECT COUNT(*) FROM metas_circuitos_diarias")
     if cur.fetchone()[0] == 0:
@@ -1094,7 +721,7 @@ def asegurar_esquema_metas_y_comisiones():
                 (promotor, circuito, segmento_principal, meta_bultos_4kg, meta_bultos_6kg,
                  meta_prospeccion_dia, precio_bodega_usd, precio_supermercado_usd,
                  precio_mayorista_usd, comision_pct, dias_habiles_mes, actualizado_en)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 22, %s)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 22, ?)
                 """,
                 (*row, f_now)
             )
@@ -1186,7 +813,7 @@ def registrar_venta_diaria_atomica(payload: dict, user_ctx: dict) -> str:
              ventas_totales_usd, tasa_bcv, ventas_totales_bs, comision_pct,
              comision_ventas_ref_usd, comision_kilos_cobrados_usd, comision_total_usd,
              estado_cobro, observaciones, registrado_por)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cod_reg,
@@ -1230,10 +857,10 @@ def registrar_venta_diaria_atomica(payload: dict, user_ctx: dict) -> str:
             cur.execute(
                 """
                 UPDATE clientes_cartera
-                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + %s, 2),
-                    fecha_ultima_compra = %s,
-                    actualizado_en = %s
-                WHERE codigo_cliente = %s
+                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + ?, 2),
+                    fecha_ultima_compra = ?,
+                    actualizado_en = ?
+                WHERE codigo_cliente = ?
                 """,
                 (saldo_add, str(payload["fecha"])[:10], datetime.now().strftime("%Y-%m-%d %H:%M"), payload["codigo_cliente"]),
             )
@@ -1259,7 +886,7 @@ def registrar_abono_kilos_cobrados(codigo_registro: str, kilos_abonados: float, 
     cur = conn.cursor()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT * FROM registro_ventas_diarias WHERE codigo_registro = %s", (codigo_registro,))
+        cur.execute("SELECT * FROM registro_ventas_diarias WHERE codigo_registro = ?", (codigo_registro,))
         row = cur.fetchone()
         if not row:
             raise ValueError(f"Registro {codigo_registro} no encontrado.")
@@ -1284,11 +911,11 @@ def registrar_abono_kilos_cobrados(codigo_registro: str, kilos_abonados: float, 
         cur.execute(
             """
             UPDATE registro_ventas_diarias
-            SET kilos_cobrados = %s,
-                comision_kilos_cobrados_usd = %s,
-                comision_total_usd = %s,
-                estado_cobro = %s
-            WHERE codigo_registro = %s
+            SET kilos_cobrados = ?,
+                comision_kilos_cobrados_usd = ?,
+                comision_total_usd = ?,
+                estado_cobro = ?
+            WHERE codigo_registro = ?
             """,
             (float(nuevo_kg_cob), float(nueva_com_cob_usd), float(nueva_com_cob_usd), nuevo_estado, codigo_registro),
         )
@@ -1298,9 +925,9 @@ def registrar_abono_kilos_cobrados(codigo_registro: str, kilos_abonados: float, 
             cur.execute(
                 """
                 UPDATE clientes_cartera
-                SET saldo_pendiente_usd = GREATEST(0.0, ROUND((saldo_pendiente_usd - %s)::numeric, 2)::double precision),
-                    actualizado_en = %s
-                WHERE codigo_cliente = %s
+                SET saldo_pendiente_usd = MAX(0.0, ROUND(saldo_pendiente_usd - ?, 2)),
+                    actualizado_en = ?
+                WHERE codigo_cliente = ?
                 """,
                 (float(monto_abonado_usd), datetime.now().strftime("%Y-%m-%d %H:%M"), reg["codigo_cliente"]),
             )
@@ -1433,7 +1060,7 @@ def registrar_auditoria_comercial(user: dict, modulo: str, accion: str, entidad_
     cur.execute(
         """
         INSERT INTO auditoria_comercial (fecha, usuario, rol, modulo, accion, entidad_id, detalle)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1458,16 +1085,16 @@ def normalizar_rif_cedula(raw_rif: str) -> str:
         return ""
     if limpio[0] in {"V", "E", "J", "G", "P"} and len(limpio) > 1:
         pref = limpio[0]
-        cuerpo = re.sub(r"\D", "", limpio[1:])
+        cuerpo = re.sub(r"\\D", "", limpio[1:])
         if pref in {"J", "G"} and len(cuerpo) >= 2:
             return f"{pref}-{cuerpo[:-1]}-{cuerpo[-1]}"
         return f"{pref}-{cuerpo}"
-    digitos = re.sub(r"\D", "", limpio)
+    digitos = re.sub(r"\\D", "", limpio)
     return f"V-{digitos}" if digitos else limpio
 
 
 def normalizar_telefono(raw_tel: str) -> str:
-    digitos = re.sub(r"\D", "", raw_tel or "")
+    digitos = re.sub(r"\\D", "", raw_tel or "")
     if len(digitos) == 11 and digitos.startswith("0"):
         return f"{digitos[:4]}-{digitos[4:]}"
     if len(digitos) == 10:
@@ -1476,11 +1103,11 @@ def normalizar_telefono(raw_tel: str) -> str:
 
 
 def normalizar_texto_titulo(raw_txt: str) -> str:
-    return re.sub(r"\s+", " ", (raw_txt or "").strip())
+    return re.sub(r"\\s+", " ", (raw_txt or "").strip())
 
 
 def generar_codigo_cliente_unico(territorio: str, rif_normalizado: str = "", modo: str = "Correlativo por Zona") -> str:
-    zon_match = re.search(r"(\d+)", territorio or "")
+    zon_match = re.search(r"(\\d+)", territorio or "")
     num_zona = zon_match.group(1).zfill(2) if zon_match else "00"
     prefijo = f"CLI-Z{num_zona}"
 
@@ -1489,31 +1116,31 @@ def generar_codigo_cliente_unico(territorio: str, rif_normalizado: str = "", mod
 
     if modo == "Basado en RIF Normalizado" and rif_normalizado:
         base_code = f"CLI-{re.sub(r'[^A-Z0-9]', '', rif_normalizado)}"
-        cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = %s", (base_code,))
+        cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = ?", (base_code,))
         if cur.fetchone()[0] == 0:
             conn.close()
             return base_code
         idx = 2
         while True:
             candidato = f"{base_code}-{idx:02d}"
-            cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = %s", (candidato,))
+            cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = ?", (candidato,))
             if cur.fetchone()[0] == 0:
                 conn.close()
                 return candidato
             idx += 1
 
-    cur.execute("SELECT codigo_cliente FROM clientes_cartera WHERE codigo_cliente LIKE %s", (f"{prefijo}-%",))
+    cur.execute("SELECT codigo_cliente FROM clientes_cartera WHERE codigo_cliente LIKE ?", (f"{prefijo}-%",))
     codigos = [r["codigo_cliente"] for r in cur.fetchall()]
     max_seq = 0
     for c in codigos:
-        m = re.search(r"-(\d+)$", c)
+        m = re.search(r"-(\\d+)$", c)
         if m:
             max_seq = max(max_seq, int(m.group(1)))
 
     while True:
         max_seq += 1
         candidato = f"{prefijo}-{max_seq:06d}"
-        cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = %s", (candidato,))
+        cur.execute("SELECT COUNT(*) FROM clientes_cartera WHERE codigo_cliente = ?", (candidato,))
         if cur.fetchone()[0] == 0:
             conn.close()
             return candidato
@@ -1563,9 +1190,9 @@ def obtener_stock_reservado_sku(sku: str, excluir_preventa_id: int | None = None
             """
             SELECT COALESCE(SUM(cantidad), 0) AS reservado
             FROM preventas
-            WHERE sku = %s
+            WHERE sku = ?
               AND estado_preventa IN ('Registrada / Preventa', 'Aprobada')
-              AND id != %s
+              AND id != ?
             """,
             (sku, excluir_preventa_id)
         )
@@ -1574,7 +1201,7 @@ def obtener_stock_reservado_sku(sku: str, excluir_preventa_id: int | None = None
             """
             SELECT COALESCE(SUM(cantidad), 0) AS reservado
             FROM preventas
-            WHERE sku = %s
+            WHERE sku = ?
               AND estado_preventa IN ('Registrada / Preventa', 'Aprobada')
             """,
             (sku,)
@@ -1797,19 +1424,19 @@ def asegurar_esquema_finanzas_robusto():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS cuentas_tesoreria (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_cuenta TEXT UNIQUE NOT NULL,
         nombre_cuenta TEXT NOT NULL,
         tipo_cuenta TEXT NOT NULL,
         moneda TEXT NOT NULL,
-        saldo_actual DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        saldo_actual REAL NOT NULL DEFAULT 0.0,
         estado TEXT NOT NULL DEFAULT 'Activa'
     )
     """)
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS facturas_emitidas (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         numero_factura TEXT UNIQUE NOT NULL,
         doc_origen TEXT DEFAULT '',
         cliente_codigo TEXT NOT NULL,
@@ -1818,20 +1445,20 @@ def asegurar_esquema_finanzas_robusto():
         fecha_emision TEXT NOT NULL,
         fecha_vencimiento TEXT NOT NULL,
         moneda TEXT NOT NULL DEFAULT 'USD',
-        tasa_cambio DOUBLE PRECISION NOT NULL,
+        tasa_cambio REAL NOT NULL,
         sku TEXT NOT NULL,
         descripcion TEXT NOT NULL,
-        cantidad DOUBLE PRECISION NOT NULL,
-        precio_unitario_usd DOUBLE PRECISION NOT NULL,
-        costo_unitario_usd DOUBLE PRECISION NOT NULL,
-        descuento_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        impuesto_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        subtotal_usd DOUBLE PRECISION NOT NULL,
-        impuesto_usd DOUBLE PRECISION NOT NULL,
-        total_usd DOUBLE PRECISION NOT NULL,
-        total_bs DOUBLE PRECISION NOT NULL,
-        monto_cobrado_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        saldo_pendiente_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        cantidad REAL NOT NULL,
+        precio_unitario_usd REAL NOT NULL,
+        costo_unitario_usd REAL NOT NULL,
+        descuento_pct REAL NOT NULL DEFAULT 0.0,
+        impuesto_pct REAL NOT NULL DEFAULT 0.0,
+        subtotal_usd REAL NOT NULL,
+        impuesto_usd REAL NOT NULL,
+        total_usd REAL NOT NULL,
+        total_bs REAL NOT NULL,
+        monto_cobrado_usd REAL NOT NULL DEFAULT 0.0,
+        saldo_pendiente_usd REAL NOT NULL DEFAULT 0.0,
         estado_documento TEXT NOT NULL DEFAULT 'EMITIDA',
         motivo_estado TEXT DEFAULT '',
         responsable TEXT NOT NULL
@@ -1840,31 +1467,31 @@ def asegurar_esquema_finanzas_robusto():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS factura_items (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         numero_factura TEXT NOT NULL,
         sku TEXT NOT NULL,
         descripcion TEXT NOT NULL,
-        cantidad DOUBLE PRECISION NOT NULL,
-        precio_unitario_usd DOUBLE PRECISION NOT NULL,
-        costo_unitario_usd DOUBLE PRECISION NOT NULL,
-        descuento_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        impuesto_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        subtotal_usd DOUBLE PRECISION NOT NULL,
-        impuesto_usd DOUBLE PRECISION NOT NULL,
-        total_usd DOUBLE PRECISION NOT NULL
+        cantidad REAL NOT NULL,
+        precio_unitario_usd REAL NOT NULL,
+        costo_unitario_usd REAL NOT NULL,
+        descuento_pct REAL NOT NULL DEFAULT 0.0,
+        impuesto_pct REAL NOT NULL DEFAULT 0.0,
+        subtotal_usd REAL NOT NULL,
+        impuesto_usd REAL NOT NULL,
+        total_usd REAL NOT NULL
     )
     """)
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS movimientos_cxc (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         numero_factura TEXT NOT NULL,
         cliente_codigo TEXT NOT NULL,
         cliente_nombre TEXT NOT NULL,
         fecha_movimiento TEXT NOT NULL,
         tipo_movimiento TEXT NOT NULL,
-        monto_usd DOUBLE PRECISION NOT NULL,
-        monto_bs DOUBLE PRECISION NOT NULL,
+        monto_usd REAL NOT NULL,
+        monto_bs REAL NOT NULL,
         referencia TEXT DEFAULT '',
         responsable TEXT NOT NULL
     )
@@ -1872,7 +1499,7 @@ def asegurar_esquema_finanzas_robusto():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS compromisos_cxp (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_cxp TEXT UNIQUE NOT NULL,
         doc_compra TEXT DEFAULT '',
         proveedor TEXT NOT NULL,
@@ -1880,10 +1507,10 @@ def asegurar_esquema_finanzas_robusto():
         fecha_emision TEXT NOT NULL,
         fecha_vencimiento TEXT NOT NULL,
         prioridad TEXT NOT NULL DEFAULT 'Media',
-        monto_total_usd DOUBLE PRECISION NOT NULL,
-        monto_pagado_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-        saldo_pendiente_usd DOUBLE PRECISION NOT NULL,
-        descuento_pronto_pago_pct DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        monto_total_usd REAL NOT NULL,
+        monto_pagado_usd REAL NOT NULL DEFAULT 0.0,
+        saldo_pendiente_usd REAL NOT NULL,
+        descuento_pronto_pago_pct REAL NOT NULL DEFAULT 0.0,
         estado_cxp TEXT NOT NULL DEFAULT 'PENDIENTE',
         responsable TEXT NOT NULL
     )
@@ -1891,7 +1518,7 @@ def asegurar_esquema_finanzas_robusto():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS gastos_costos (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         codigo_registro TEXT UNIQUE NOT NULL,
         fecha TEXT NOT NULL,
         clasificacion TEXT NOT NULL,
@@ -1899,9 +1526,9 @@ def asegurar_esquema_finanzas_robusto():
         centro_costo TEXT NOT NULL,
         rubro_o_sku TEXT NOT NULL,
         concepto TEXT NOT NULL,
-        monto_usd DOUBLE PRECISION NOT NULL,
-        tasa_bcv DOUBLE PRECISION NOT NULL,
-        monto_bs DOUBLE PRECISION NOT NULL,
+        monto_usd REAL NOT NULL,
+        tasa_bcv REAL NOT NULL,
+        monto_bs REAL NOT NULL,
         estado_aprobacion TEXT NOT NULL DEFAULT 'Aprobado',
         responsable TEXT NOT NULL
     )
@@ -1909,11 +1536,11 @@ def asegurar_esquema_finanzas_robusto():
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS presupuestos_partidas (
-        id SERIAL PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         periodo TEXT NOT NULL,
         unidad_o_centro TEXT NOT NULL,
         rubro TEXT NOT NULL,
-        monto_presupuestado_usd DOUBLE PRECISION NOT NULL,
+        monto_presupuestado_usd REAL NOT NULL,
         actualizado_por TEXT NOT NULL,
         fecha TEXT NOT NULL
     )
@@ -1928,7 +1555,7 @@ def asegurar_esquema_finanzas_robusto():
             ("CTA-DIG-USD", "Billetera / Canal Digital Divisas", "Digital", "USD", 0.0, "Activa")
         ]
         cur.executemany(
-            "INSERT INTO cuentas_tesoreria (codigo_cuenta, nombre_cuenta, tipo_cuenta, moneda, saldo_actual, estado) VALUES (%s, %s, %s, %s, %s, %s)",
+            "INSERT INTO cuentas_tesoreria (codigo_cuenta, nombre_cuenta, tipo_cuenta, moneda, saldo_actual, estado) VALUES (?, ?, ?, ?, ?, ?)",
             cuentas_ini
         )
 
@@ -1943,7 +1570,7 @@ def asegurar_esquema_finanzas_robusto():
             (periodo_act, "Comercialización y Ventas", "Promoción y Despacho", 900.0, "gerencia", f_act)
         ]
         cur.executemany(
-            "INSERT INTO presupuestos_partidas (periodo, unidad_o_centro, rubro, monto_presupuestado_usd, actualizado_por, fecha) VALUES (%s, %s, %s, %s, %s, %s)",
+            "INSERT INTO presupuestos_partidas (periodo, unidad_o_centro, rubro, monto_presupuestado_usd, actualizado_por, fecha) VALUES (?, ?, ?, ?, ?, ?)",
             partidas_ini
         )
 
@@ -2011,7 +1638,7 @@ def emitir_factura_atomica(
              cantidad, precio_unitario_usd, costo_unitario_usd, descuento_pct, impuesto_pct,
              subtotal_usd, impuesto_usd, total_usd, total_bs, monto_cobrado_usd,
              saldo_pendiente_usd, estado_documento, motivo_estado, responsable)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
             """,
             (
                 num_fac, doc_origen.strip(), cliente_codigo.strip(), cliente_nombre.strip(),
@@ -2029,7 +1656,7 @@ def emitir_factura_atomica(
                 INSERT INTO movimientos_cxc
                 (numero_factura, cliente_codigo, cliente_nombre, fecha_movimiento,
                  tipo_movimiento, monto_usd, monto_bs, referencia, responsable)
-                VALUES (%s, %s, %s, %s, 'CARGO_FACTURA', %s, %s, %s, %s)
+                VALUES (?, ?, ?, ?, 'CARGO_FACTURA', ?, ?, ?, ?)
                 """,
                 (
                     num_fac, cliente_codigo.strip(), cliente_nombre.strip(),
@@ -2040,9 +1667,9 @@ def emitir_factura_atomica(
             cur.execute(
                 """
                 UPDATE clientes_cartera
-                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + %s, 2),
-                    fecha_ultima_compra = %s
-                WHERE codigo_cliente = %s
+                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + ?, 2),
+                    fecha_ultima_compra = ?
+                WHERE codigo_cliente = ?
                 """,
                 (float(saldo_ini), fecha_emision_str[:10], cliente_codigo.strip())
             )
@@ -2053,7 +1680,7 @@ def emitir_factura_atomica(
                 INSERT INTO tesoreria
                 (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
                  metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-                VALUES (%s, %s, 'Ingreso', %s, %s, %s, 'Contado / Facturación', %s, %s, %s, %s, %s)
+                VALUES (?, ?, 'Ingreso', ?, ?, ?, 'Contado / Facturación', ?, ?, ?, ?, ?)
                 """,
                 (
                     cod_rec, fecha_emision_str, f"Cobro contado factura {num_fac} ({descripcion})",
@@ -2062,7 +1689,7 @@ def emitir_factura_atomica(
                 )
             )
             cur.execute(
-                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + %s, 2) WHERE codigo_cuenta = 'CTA-CAJA-USD'",
+                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + ?, 2) WHERE codigo_cuenta = 'CTA-CAJA-USD'",
                 (float(total_usd),)
             )
 
@@ -2172,7 +1799,7 @@ def emitir_factura_multisku_atomica(
              cantidad, precio_unitario_usd, costo_unitario_usd, descuento_pct, impuesto_pct,
              subtotal_usd, impuesto_usd, total_usd, total_bs, monto_cobrado_usd,
              saldo_pendiente_usd, estado_documento, motivo_estado, responsable)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
             """,
             (
                 num_fac, doc_origen.strip(), cliente_codigo.strip(), cliente_nombre.strip(),
@@ -2191,7 +1818,7 @@ def emitir_factura_multisku_atomica(
                 (numero_factura, sku, descripcion, cantidad, precio_unitario_usd,
                  costo_unitario_usd, descuento_pct, impuesto_pct, subtotal_usd,
                  impuesto_usd, total_usd)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     num_fac, l["sku"], l["descripcion"], float(l["cantidad"]),
@@ -2207,7 +1834,7 @@ def emitir_factura_multisku_atomica(
                 INSERT INTO movimientos_cxc
                 (numero_factura, cliente_codigo, cliente_nombre, fecha_movimiento,
                  tipo_movimiento, monto_usd, monto_bs, referencia, responsable)
-                VALUES (%s, %s, %s, %s, 'CARGO_FACTURA', %s, %s, %s, %s)
+                VALUES (?, ?, ?, ?, 'CARGO_FACTURA', ?, ?, ?, ?)
                 """,
                 (
                     num_fac, cliente_codigo.strip(), cliente_nombre.strip(),
@@ -2218,9 +1845,9 @@ def emitir_factura_multisku_atomica(
             cur.execute(
                 """
                 UPDATE clientes_cartera
-                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + %s, 2),
-                    fecha_ultima_compra = %s
-                WHERE codigo_cliente = %s
+                SET saldo_pendiente_usd = ROUND(saldo_pendiente_usd + ?, 2),
+                    fecha_ultima_compra = ?
+                WHERE codigo_cliente = ?
                 """,
                 (float(saldo_ini), fecha_emision_str[:10], cliente_codigo.strip())
             )
@@ -2231,7 +1858,7 @@ def emitir_factura_multisku_atomica(
                 INSERT INTO tesoreria
                 (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
                  metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-                VALUES (%s, %s, 'Ingreso', %s, %s, %s, 'Contado / Facturación', %s, %s, %s, %s, %s)
+                VALUES (?, ?, 'Ingreso', ?, ?, ?, 'Contado / Facturación', ?, ?, ?, ?, ?)
                 """,
                 (
                     cod_rec, fecha_emision_str, f"Cobro contado factura {num_fac} ({len(lineas_calc)} SKUs)",
@@ -2240,7 +1867,7 @@ def emitir_factura_multisku_atomica(
                 )
             )
             cur.execute(
-                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + %s, 2) WHERE codigo_cuenta = 'CTA-CAJA-USD'",
+                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + ?, 2) WHERE codigo_cuenta = 'CTA-CAJA-USD'",
                 (float(tot_usd),)
             )
 
@@ -2288,7 +1915,7 @@ def registrar_cobro_cxc_atomico(
     cur = conn.cursor()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT * FROM facturas_emitidas WHERE numero_factura = %s", (numero_factura,))
+        cur.execute("SELECT * FROM facturas_emitidas WHERE numero_factura = ?", (numero_factura,))
         fac = cur.fetchone()
         if not fac:
             raise ValueError(f"No existe la factura {numero_factura}.")
@@ -2307,8 +1934,8 @@ def registrar_cobro_cxc_atomico(
         cur.execute(
             """
             UPDATE facturas_emitidas
-            SET monto_cobrado_usd = %s, saldo_pendiente_usd = %s, estado_documento = %s
-            WHERE numero_factura = %s
+            SET monto_cobrado_usd = ?, saldo_pendiente_usd = ?, estado_documento = ?
+            WHERE numero_factura = ?
             """,
             (float(nuevo_cobrado), float(nuevo_saldo), nuevo_estado, numero_factura)
         )
@@ -2318,7 +1945,7 @@ def registrar_cobro_cxc_atomico(
             INSERT INTO movimientos_cxc
             (numero_factura, cliente_codigo, cliente_nombre, fecha_movimiento,
              tipo_movimiento, monto_usd, monto_bs, referencia, responsable)
-            VALUES (%s, %s, %s, %s, 'ABONO_COBRANZA', %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, 'ABONO_COBRANZA', ?, ?, ?, ?)
             """,
             (
                 numero_factura, fac["cliente_codigo"], fac["cliente_nombre"], fecha_now,
@@ -2330,9 +1957,9 @@ def registrar_cobro_cxc_atomico(
         cur.execute(
             """
             UPDATE clientes_cartera
-            SET saldo_pendiente_usd = GREATEST(0.0, ROUND((saldo_pendiente_usd - %s)::numeric, 2)::double precision),
-                estado_cliente = CASE WHEN GREATEST(0.0, ROUND((saldo_pendiente_usd - %s)::numeric, 2)::double precision) = 0 AND estado_cliente = 'Moroso' THEN 'Activo' ELSE estado_cliente END
-            WHERE codigo_cliente = %s
+            SET saldo_pendiente_usd = MAX(0.0, ROUND(saldo_pendiente_usd - ?, 2)),
+                estado_cliente = CASE WHEN MAX(0.0, ROUND(saldo_pendiente_usd - ?, 2)) = 0 AND estado_cliente = 'Moroso' THEN 'Activo' ELSE estado_cliente END
+            WHERE codigo_cliente = ?
             """,
             (float(total_aplicado), float(total_aplicado), fac["cliente_codigo"])
         )
@@ -2344,7 +1971,7 @@ def registrar_cobro_cxc_atomico(
             INSERT INTO tesoreria
             (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
              metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-            VALUES (%s, %s, 'Ingreso', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, 'Ingreso', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cod_rec, fecha_now, f"Cobro CxC factura {numero_factura} (Retención: ${ret_d:,.2f})",
@@ -2353,7 +1980,7 @@ def registrar_cobro_cxc_atomico(
             )
         )
         cur.execute(
-            "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + %s, 2) WHERE codigo_cuenta = %s",
+            "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + ?, 2) WHERE codigo_cuenta = ?",
             (float(cobro_d), codigo_cuenta)
         )
 
@@ -2375,7 +2002,7 @@ def anular_o_emitir_nota_credito_factura(numero_factura: str, accion_doc: str, m
     cur = conn.cursor()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT * FROM facturas_emitidas WHERE numero_factura = %s", (numero_factura,))
+        cur.execute("SELECT * FROM facturas_emitidas WHERE numero_factura = ?", (numero_factura,))
         fac = cur.fetchone()
         if not fac:
             raise ValueError(f"Factura {numero_factura} no encontrada.")
@@ -2390,8 +2017,8 @@ def anular_o_emitir_nota_credito_factura(numero_factura: str, accion_doc: str, m
         cur.execute(
             """
             UPDATE facturas_emitidas
-            SET estado_documento = %s, saldo_pendiente_usd = 0.0, motivo_estado = %s
-            WHERE numero_factura = %s
+            SET estado_documento = ?, saldo_pendiente_usd = 0.0, motivo_estado = ?
+            WHERE numero_factura = ?
             """,
             (nuevo_estado, motivo.strip(), numero_factura)
         )
@@ -2402,7 +2029,7 @@ def anular_o_emitir_nota_credito_factura(numero_factura: str, accion_doc: str, m
                 INSERT INTO movimientos_cxc
                 (numero_factura, cliente_codigo, cliente_nombre, fecha_movimiento,
                  tipo_movimiento, monto_usd, monto_bs, referencia, responsable)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     numero_factura, fac["cliente_codigo"], fac["cliente_nombre"], fecha_now,
@@ -2413,8 +2040,8 @@ def anular_o_emitir_nota_credito_factura(numero_factura: str, accion_doc: str, m
             cur.execute(
                 """
                 UPDATE clientes_cartera
-                SET saldo_pendiente_usd = GREATEST(0.0, ROUND((saldo_pendiente_usd - %s)::numeric, 2)::double precision)
-                WHERE codigo_cliente = %s
+                SET saldo_pendiente_usd = MAX(0.0, ROUND(saldo_pendiente_usd - ?, 2))
+                WHERE codigo_cliente = ?
                 """,
                 (float(saldo_pend), fac["cliente_codigo"])
             )
@@ -2461,7 +2088,7 @@ def registrar_gasto_o_costo_atomico(
             INSERT INTO gastos_costos
             (codigo_registro, fecha, clasificacion, naturaleza, centro_costo,
              rubro_o_sku, concepto, monto_usd, tasa_bcv, monto_bs, estado_aprobacion, responsable)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Aprobado', %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Aprobado', ?)
             """,
             (
                 cod_reg, fecha_now, clasificacion, naturaleza, centro_costo,
@@ -2476,7 +2103,7 @@ def registrar_gasto_o_costo_atomico(
                 INSERT INTO tesoreria
                 (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
                  metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-                VALUES (%s, %s, 'Egreso', %s, %s, %s, 'Tesorería / Caja', %s, %s, %s, %s, %s)
+                VALUES (?, ?, 'Egreso', ?, ?, ?, 'Tesorería / Caja', ?, ?, ?, ?, ?)
                 """,
                 (
                     cod_rec, fecha_now, f"[{clasificacion}] {concepto.strip()}",
@@ -2484,7 +2111,7 @@ def registrar_gasto_o_costo_atomico(
                 )
             )
             cur.execute(
-                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual - %s, 2) WHERE codigo_cuenta = %s",
+                "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual - ?, 2) WHERE codigo_cuenta = ?",
                 (float(monto_d), codigo_cuenta)
             )
 
@@ -2526,7 +2153,7 @@ def registrar_cxp_y_pago_atomico(
             (codigo_cxp, doc_compra, proveedor, rif_proveedor, fecha_emision,
              fecha_vencimiento, prioridad, monto_total_usd, monto_pagado_usd,
              saldo_pendiente_usd, descuento_pronto_pago_pct, estado_cxp, responsable)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0.0, %s, %s, 'PENDIENTE', %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'PENDIENTE', ?)
             """,
             (
                 cod_cxp, doc_compra.strip(), proveedor.strip(), rif_proveedor.strip(),
@@ -2554,7 +2181,7 @@ def abonar_cxp_atomico(codigo_cxp: str, monto_pago, codigo_cuenta: str, metodo_p
     cur = conn.cursor()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        cur.execute("SELECT * FROM compromisos_cxp WHERE codigo_cxp = %s", (codigo_cxp,))
+        cur.execute("SELECT * FROM compromisos_cxp WHERE codigo_cxp = ?", (codigo_cxp,))
         row = cur.fetchone()
         if not row:
             raise ValueError(f"Compromiso {codigo_cxp} no encontrado.")
@@ -2571,8 +2198,8 @@ def abonar_cxp_atomico(codigo_cxp: str, monto_pago, codigo_cuenta: str, metodo_p
         cur.execute(
             """
             UPDATE compromisos_cxp
-            SET monto_pagado_usd = %s, saldo_pendiente_usd = %s, estado_cxp = %s
-            WHERE codigo_cxp = %s
+            SET monto_pagado_usd = ?, saldo_pendiente_usd = ?, estado_cxp = ?
+            WHERE codigo_cxp = ?
             """,
             (float(nuevo_pagado), float(nuevo_saldo), nuevo_estado, codigo_cxp)
         )
@@ -2583,7 +2210,7 @@ def abonar_cxp_atomico(codigo_cxp: str, monto_pago, codigo_cuenta: str, metodo_p
             INSERT INTO tesoreria
             (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
              metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-            VALUES (%s, %s, 'Egreso', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, 'Egreso', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cod_rec, fecha_now, f"Pago compromiso CxP {codigo_cxp}",
@@ -2592,7 +2219,7 @@ def abonar_cxp_atomico(codigo_cxp: str, monto_pago, codigo_cuenta: str, metodo_p
             )
         )
         cur.execute(
-            "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual - %s, 2) WHERE codigo_cuenta = %s",
+            "UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual - ?, 2) WHERE codigo_cuenta = ?",
             (float(pago_d), codigo_cuenta)
         )
 
@@ -2712,7 +2339,7 @@ with st.sidebar:
     with c2:
         render_logo(LOGO_PORTU_PATH, "Por Tu Café")
 
-    st.markdown(f"**Unidad Activa:**\n`{user['unidad']}`")
+    st.markdown(f"**Unidad Activa:**\\n`{user['unidad']}`")
     st.markdown(f"**Responsable:** {user['nombre_completo']}")
     st.markdown(f"**Cargo / Nivel RBAC:** {user['cargo']} (`{nivel_rbac}`)")
     st.markdown("---")
@@ -2917,14 +2544,14 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                 conn = get_connection()
                 cur = conn.cursor()
                 cur.execute(
-                    "UPDATE inventario SET stock_actual = %s, ubicacion_bodega = %s WHERE sku = %s",
+                    "UPDATE inventario SET stock_actual = ?, ubicacion_bodega = ? WHERE sku = ?",
                     (nuevo_stock, ubic_final, sku_e)
                 )
                 cur.execute(
                     """
                     INSERT INTO movimientos_almacen
                     (codigo_doc, fecha, tipo_movimiento, sku, cantidad, lote, origen_destino, responsable, observaciones)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cod_ent,
@@ -3023,17 +2650,17 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
             else:
                 conn = get_connection()
                 cur = conn.cursor()
-                cur.execute("SELECT COUNT(*) FROM inventario WHERE sku = %s", (sku_val,))
+                cur.execute("SELECT COUNT(*) FROM inventario WHERE sku = ?", (sku_val,))
                 existe = cur.fetchone()[0] > 0
 
                 if existe:
                     cur.execute(
                         """
                         UPDATE inventario
-                        SET nombre = %s, categoria = %s, unidad_medida = %s,
-                            stock_actual = %s, stock_minimo = %s, costo_unitario_usd = %s,
-                            precio_detal_usd = %s, precio_mayor_usd = %s, ubicacion_bodega = %s
-                        WHERE sku = %s
+                        SET nombre = ?, categoria = ?, unidad_medida = ?,
+                            stock_actual = ?, stock_minimo = ?, costo_unitario_usd = ?,
+                            precio_detal_usd = ?, precio_mayor_usd = ?, ubicacion_bodega = ?
+                        WHERE sku = ?
                         """,
                         (
                             nombre_val,
@@ -3049,6 +2676,10 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                         )
                     )
                     conn.commit()
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
                     conn.close()
                     respaldar_catalogo_skus_persistente()
                     registrar_auditoria_comercial(user, "Inventario", "ACTUALIZAR_SKU", sku_val, f"{nombre_val} | {categoria_val}")
@@ -3059,7 +2690,7 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                         INSERT INTO inventario
                         (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
                          costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             sku_val,
@@ -3081,7 +2712,7 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                             """
                             INSERT INTO movimientos_almacen
                             (codigo_doc, fecha, tipo_movimiento, sku, cantidad, lote, origen_destino, responsable, observaciones)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 cod_ini,
@@ -3096,6 +2727,10 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                             )
                         )
                     conn.commit()
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
                     conn.close()
                     respaldar_catalogo_skus_persistente()
                     registrar_auditoria_comercial(user, "Inventario", "CREAR_SKU", sku_val, f"{nombre_val} | Stock inicial: {stock_actual_val}")
@@ -3142,10 +2777,10 @@ elif modulo_activo == "1. Almacén, Recepción e Inventario":
                 )
                 conn = get_connection()
                 cur = conn.cursor()
-                cur.execute("UPDATE inventario SET stock_actual = %s WHERE sku = %s", (nuevo_stock, sku_sel))
+                cur.execute("UPDATE inventario SET stock_actual = ? WHERE sku = ?", (nuevo_stock, sku_sel))
                 cur.execute("""
                     INSERT INTO movimientos_almacen (codigo_doc, fecha, tipo_movimiento, sku, cantidad, lote, origen_destino, responsable, observaciones)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (cod_doc, fecha_str, tipo_mov, sku_sel, float(cantidad_mov), lote_mov, origen_mov, user["username"], obs_mov))
                 conn.commit()
                 conn.close()
@@ -3267,7 +2902,7 @@ elif modulo_activo == "2. Compras y Acopio Agrícola":
                         INSERT INTO inventario
                         (sku, nombre, categoria, unidad_medida, stock_actual, stock_minimo,
                          costo_unitario_usd, precio_detal_usd, precio_mayor_usd, ubicacion_bodega)
-                        VALUES (%s, %s, %s, %s, %s, 1.0, %s, 0.0, 0.0, %s)
+                        VALUES (?, ?, ?, ?, ?, 1.0, ?, 0.0, 0.0, ?)
                         """,
                         (
                             sku_c,
@@ -3284,13 +2919,13 @@ elif modulo_activo == "2. Compras y Acopio Agrícola":
                     prod_row = df_inv[df_inv["sku"] == sku_c].iloc[0]
                     nombre_rubro_pdf = desc_directa_comp.strip() or prod_row["nombre"]
                     cur.execute(
-                        "UPDATE inventario SET stock_actual = stock_actual + %s, costo_unitario_usd = %s WHERE sku = %s",
+                        "UPDATE inventario SET stock_actual = stock_actual + ?, costo_unitario_usd = ? WHERE sku = ?",
                         (float(cant_compra), float(costo_u), sku_c)
                     )
 
                 cur.execute("""
                     INSERT INTO compras (codigo_compra, fecha, proveedor_productor, cedula_rif, municipio_estado, tipo_adquisicion, sku, cantidad, costo_unitario_usd, total_usd, tasa_bcv, total_bs, estado_pago, observaciones, responsable)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     cod_comp, fecha_str, proveedor.strip(), rif_prov.strip(), origen_geo.strip(),
                     tipo_adq, sku_c, float(cant_compra), float(costo_u), total_usd,
@@ -3303,7 +2938,7 @@ elif modulo_activo == "2. Compras y Acopio Agrícola":
                     """
                     INSERT INTO movimientos_almacen
                     (codigo_doc, fecha, tipo_movimiento, sku, cantidad, lote, origen_destino, responsable, observaciones)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cod_ent_comp, fecha_str, f"Entrada - {tipo_adq}", sku_c, float(cant_compra),
@@ -3320,7 +2955,7 @@ elif modulo_activo == "2. Compras y Acopio Agrícola":
                         INSERT INTO gastos_costos
                         (codigo_registro, fecha, clasificacion, naturaleza, centro_costo,
                          rubro_o_sku, concepto, monto_usd, tasa_bcv, monto_bs, estado_aprobacion, responsable)
-                        VALUES (%s, %s, %s, 'Variable', 'Compras y Acopio', %s, %s, %s, %s, %s, 'Aprobado', %s)
+                        VALUES (?, ?, ?, 'Variable', 'Compras y Acopio', ?, ?, ?, ?, ?, 'Aprobado', ?)
                         """,
                         (
                             cod_gc_comp, fecha_str, clasif_auto, f"{sku_c} - {nombre_rubro_pdf}",
@@ -3330,6 +2965,10 @@ elif modulo_activo == "2. Compras y Acopio Agrícola":
                     )
 
                 conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
                 conn.close()
                 respaldar_catalogo_skus_persistente()
                 registrar_auditoria_comercial(user, "Compras", "ORDEN_COMPRA", cod_comp, f"{tipo_adq} | {sku_c} ({nombre_rubro_pdf}) | ${total_usd:,.2f}")
@@ -3689,22 +3328,22 @@ elif modulo_activo == "3. Finanzas, Facturación y Tesorería":
                     cod_rec = generar_codigo("REC", "tesoreria")
                     cur.execute("""
                         INSERT INTO tesoreria (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero, metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (cod_rec, fecha_str, tipo_op, concepto.strip(), doc_ref.strip(), tercero.strip(), metodo, referencia.strip(), float(monto_d), float(tasa_d), float(monto_bs), user["username"]))
 
                     delta_cta = float(monto_d) if tipo_op == "Ingreso" else float(-monto_d)
-                    cur.execute("UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + %s, 2) WHERE codigo_cuenta = %s", (delta_cta, cod_cta_sel))
+                    cur.execute("UPDATE cuentas_tesoreria SET saldo_actual = ROUND(saldo_actual + ?, 2) WHERE codigo_cuenta = ?", (delta_cta, cod_cta_sel))
 
                     if tipo_op == "Ingreso" and doc_ref.strip().startswith("VTA-"):
-                        cur.execute("UPDATE ventas SET estado_cobro = 'Cobrado' WHERE codigo_venta = %s", (doc_ref.strip(),))
+                        cur.execute("UPDATE ventas SET estado_cobro = 'Cobrado' WHERE codigo_venta = ?", (doc_ref.strip(),))
                     elif tipo_op == "Egreso" and doc_ref.strip().startswith("COMP-"):
-                        cur.execute("UPDATE compras SET estado_pago = 'Pagado' WHERE codigo_compra = %s", (doc_ref.strip(),))
+                        cur.execute("UPDATE compras SET estado_pago = 'Pagado' WHERE codigo_compra = ?", (doc_ref.strip(),))
                     conn.commit()
                 except Exception as e:
                     conn.rollback()
-                    conn.close()
                     st.error(f"Error en transacción de tesorería: {e}")
-                    raise
+                    conn.close()
+                    st.stop()
                 conn.close()
 
                 registrar_auditoria_comercial(user, "Tesorería", f"TESO_{tipo_op.upper()}", cod_rec, f"{cod_cta_sel} | ${monto_d:,.2f} | {concepto.strip()}")
@@ -3907,7 +3546,7 @@ elif modulo_activo == "3. Finanzas, Facturación y Tesorería":
                 conn = get_connection()
                 cur = conn.cursor()
                 cur.execute(
-                    "INSERT INTO presupuestos_partidas (periodo, unidad_o_centro, rubro, monto_presupuestado_usd, actualizado_por, fecha) VALUES (%s, %s, %s, %s, %s, %s)",
+                    "INSERT INTO presupuestos_partidas (periodo, unidad_o_centro, rubro, monto_presupuestado_usd, actualizado_por, fecha) VALUES (?, ?, ?, ?, ?, ?)",
                     (per_p.strip(), cc_p, rub_p.strip(), float(m_pres_p), user["username"], datetime.now().strftime("%Y-%m-%d %H:%M"))
                 )
                 conn.commit()
@@ -4298,7 +3937,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                 conn = get_connection()
                 cur = conn.cursor()
                 cur.execute(
-                    "SELECT codigo_cliente, nombre_comercio FROM clientes_cartera WHERE REPLACE(UPPER(rif_cedula), '-', '') = %s OR LOWER(nombre_comercio) = LOWER(%s)",
+                    "SELECT codigo_cliente, nombre_comercio FROM clientes_cartera WHERE REPLACE(UPPER(rif_cedula), '-', '') = ? OR LOWER(nombre_comercio) = LOWER(?)",
                     (re.sub(r"[^A-Z0-9]", "", rif_norm), nombre_norm)
                 )
                 duplicado = cur.fetchone()
@@ -4314,7 +3953,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                         (codigo_cliente, nombre_comercio, rif_cedula, telefono, direccion, territorio, municipio,
                          geolocalizacion, segmento, vendedor_asignado, estado_cliente, limite_credito_usd,
                          dias_credito, saldo_pendiente_usd, fecha_ultima_compra, observaciones, creado_en, actualizado_en)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0.0, '', %s, %s, %s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, '', ?, ?, ?)
                         """,
                         (
                             cod_cli, nombre_norm, rif_norm, tel_norm, dir_norm, territorio_cli, municipio_cli,
@@ -4413,7 +4052,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                              impuesto_pct, subtotal_usd, descuento_usd, impuesto_usd, total_usd, total_bs,
                              stock_reservado, estado_preventa, requiere_aprobacion, aprobado_por,
                              codigo_venta_vinculado, observaciones, creado_por, actualizado_en)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', %s, %s, %s)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
                             """,
                             (
                                 cod_prev, fecha_str, int(cli_row["id"]), cli_row["codigo_cliente"],
@@ -4430,7 +4069,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                             """
                             INSERT INTO historial_preventas
                             (codigo_preventa, estado_anterior, estado_nuevo, usuario, rol, motivo, fecha)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
                             (cod_prev, "N/A", estado_ini_prev, user["username"], nivel_rbac, "Creación inicial de preventa", fecha_str)
                         )
@@ -4506,7 +4145,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
 
                     cod_vta_gen = p_row["codigo_venta_vinculado"]
                     if nuevo_estado_prev == "Facturada / Despachada" and not cod_vta_gen:
-                        cur.execute("SELECT stock_actual FROM inventario WHERE sku = %s", (p_row["sku"],))
+                        cur.execute("SELECT stock_actual FROM inventario WHERE sku = ?", (p_row["sku"],))
                         inv_r = cur.fetchone()
                         stock_act_sku = float(inv_r["stock_actual"]) if inv_r else 0.0
                         if stock_act_sku < float(p_row["cantidad"]):
@@ -4522,7 +4161,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                             (codigo_venta, fecha, cliente_comercio, rif_cedula, territorio, municipio, promotor,
                              escala_precio, sku, cantidad, precio_unitario_usd, total_usd, tasa_bcv, total_bs,
                              condicion_pago, estado_despacho, estado_cobro, responsable)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 cod_vta_gen, fecha_now, p_row["cliente_nombre"], p_row["rif_cliente"],
@@ -4532,15 +4171,15 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                                 p_row["condicion_pago"], "Despachado", est_cob, user["username"]
                             )
                         )
-                        cur.execute("UPDATE inventario SET stock_actual = stock_actual - %s WHERE sku = %s", (float(p_row["cantidad"]), p_row["sku"]))
+                        cur.execute("UPDATE inventario SET stock_actual = stock_actual - ? WHERE sku = ?", (float(p_row["cantidad"]), p_row["sku"]))
                         if est_cob == "Pendiente de Cobro":
                             cur.execute(
-                                "UPDATE clientes_cartera SET saldo_pendiente_usd = saldo_pendiente_usd + %s, fecha_ultima_compra = %s WHERE codigo_cliente = %s",
+                                "UPDATE clientes_cartera SET saldo_pendiente_usd = saldo_pendiente_usd + ?, fecha_ultima_compra = ? WHERE codigo_cliente = ?",
                                 (float(p_row["total_usd"]), fecha_now[:10], p_row["codigo_cliente"])
                             )
                         else:
                             cur.execute(
-                                "UPDATE clientes_cartera SET fecha_ultima_compra = %s WHERE codigo_cliente = %s",
+                                "UPDATE clientes_cartera SET fecha_ultima_compra = ? WHERE codigo_cliente = ?",
                                 (fecha_now[:10], p_row["codigo_cliente"])
                             )
 
@@ -4549,9 +4188,9 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                     cur.execute(
                         """
                         UPDATE preventas
-                        SET estado_preventa = %s, stock_reservado = %s, aprobado_por = %s,
-                            codigo_venta_vinculado = %s, actualizado_en = %s
-                        WHERE codigo_preventa = %s
+                        SET estado_preventa = ?, stock_reservado = ?, aprobado_por = ?,
+                            codigo_venta_vinculado = ?, actualizado_en = ?
+                        WHERE codigo_preventa = ?
                         """,
                         (nuevo_estado_prev, nuevo_reservado, aprob_por_upd, cod_vta_gen, fecha_now, cod_p_sel)
                     )
@@ -4559,7 +4198,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                         """
                         INSERT INTO historial_preventas
                         (codigo_preventa, estado_anterior, estado_nuevo, usuario, rol, motivo, fecha)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (cod_p_sel, estado_ant, nuevo_estado_prev, user["username"], nivel_rbac, motivo_cambio.strip() or "Actualización de flujo", fecha_now)
                     )
@@ -4644,8 +4283,8 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                         cur.execute(
                             """
                             UPDATE clientes_cartera
-                            SET saldo_pendiente_usd = %s, estado_cliente = %s, limite_credito_usd = %s, actualizado_en = %s
-                            WHERE codigo_cliente = %s
+                            SET saldo_pendiente_usd = ?, estado_cliente = ?, limite_credito_usd = ?, actualizado_en = ?
+                            WHERE codigo_cliente = ?
                             """,
                             (nuevo_saldo, estado_final, float(nuevo_lim_cart), fecha_now, cod_c)
                         )
@@ -4657,7 +4296,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                                 INSERT INTO tesoreria
                                 (codigo_recibo, fecha, tipo_operacion, concepto, doc_asociado, tercero,
                                  metodo_pago, referencia, monto_usd, tasa_bcv, monto_bs, responsable)
-                                VALUES (%s, %s, 'Ingreso', %s, %s, %s, 'Transferencia / Cobranza', %s, %s, %s, %s, %s)
+                                VALUES (?, ?, 'Ingreso', ?, ?, ?, 'Transferencia / Cobranza', ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     cod_rec, fecha_now, f"Abono cartera cliente {c_row['nombre_comercio']}",
@@ -4693,7 +4332,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                             """
                             INSERT INTO bitacora_cartera
                             (codigo_cliente, cliente_nombre, tipo_evento, resumen, proxima_accion, vendedor, fecha)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
                             (cod_b, b_row["nombre_comercio"], tipo_ev, normalizar_texto_titulo(resumen_ev), normalizar_texto_titulo(prox_acc), user["nombre_completo"], fecha_now)
                         )
@@ -4722,7 +4361,7 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
                 cur.execute(
                     """
                     INSERT INTO metas_comerciales (periodo, meta_diaria_usd, meta_mensual_usd, dias_habiles_mes, actualizado_por, fecha)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (datetime.now().strftime("%Y-%m"), float(m_diaria), float(m_mensual), int(d_habiles), user["username"], datetime.now().strftime("%Y-%m-%d %H:%M"))
                 )
@@ -4796,422 +4435,110 @@ elif modulo_activo == "4. Despacho, Comercialización y Ventas":
             if df_inv_disp.empty:
                 st.warning("No hay existencia disponible en almacén para despachar.")
             else:
-                with st.form("form_venta_directa_comercial"):
+                with st.form("form_venta_despacho_directo"):
                     c1, c2, c3 = st.columns(3)
-                    cliente_d = c1.text_input("Comercio / Cliente", placeholder="Ej: Supermercado El Sol C.A.")
-                    rif_d = c2.text_input("RIF / Cédula", placeholder="Ej: J-30981234-5")
-                    promotor_d = c3.selectbox("Promotor de Ventas", PROMOTORES_COMERCIALES, key="vta_dir_prom")
+                    cliente_v = c1.text_input("Cliente / Comercio / Bodega", placeholder="Ej: Bodega Central San Felipe")
+                    rif_cli = c2.text_input("Cédula / RIF del Cliente", placeholder="Ej: V-18965412 / J-50112233-4")
+                    promotor = c3.selectbox("Promotor / Vendedor", PROMOTORES_COMERCIALES, key="vta_prom")
 
                     c4, c5, c6 = st.columns(3)
-                    territorio_d = c4.selectbox("Territorio Comercial", TERRITORIOS_YARACUY, key="vta_dir_terr")
-                    municipio_d = c5.selectbox("Municipio", MUNICIPIOS_OPERATIVOS, key="vta_dir_mun")
-                    escala_d = c6.selectbox("Escala de Precio", ["Mayorista", "Detal / Bodega"], key="vta_dir_esc")
+                    zona_v = c4.selectbox("Territorio / Ruta", TERRITORIOS_YARACUY, key="vta_terr")
+                    mun_v = c5.selectbox("Municipio", MUNICIPIOS_OPERATIVOS, key="vta_mun")
+                    escala_p = c6.selectbox("Escala de Precio", ["Mayorista", "Detal / Bodega"], key="vta_esc")
 
                     c7, c8, c9 = st.columns(3)
-                    prod_d = c7.selectbox("Producto / SKU", df_inv_disp["sku"] + " | " + df_inv_disp["nombre"] + " (Disp: " + df_inv_disp["stock_actual"].astype(str) + ")", key="vta_dir_prod")
-                    cant_d = c8.number_input("Cantidad", min_value=1.0, value=5.0, key="vta_dir_cant")
-                    cond_d = c9.selectbox("Condición de Pago", ["Contado", "Crédito 7 Días", "Crédito 15 Días", "Trueque / Acopio"], key="vta_dir_cond")
+                    prod_v = c7.selectbox("Producto / SKU", df_inv_disp["sku"] + " | " + df_inv_disp["nombre"] + " (Stock: " + df_inv_disp["stock_actual"].astype(str) + ")", key="vta_prod")
+                    cant_v = c8.number_input("Cantidad a Despachar", min_value=0.01, value=5.0, step=1.0, key="vta_cant")
+                    cond_pago = c9.selectbox("Condición de Cobro", ["Contado", "Crédito 7 Días", "Crédito 15 Días", "Trueque / Acopio"], key="vta_cond")
 
-                    btn_vta_d = st.form_submit_button("Procesar Venta Directa y Generar Guía PDF", type="primary")
+                    submitted_venta = st.form_submit_button("Facturar, Descontar Stock y Generar Guía PDF", type="primary")
 
-                if btn_vta_d:
-                    if not cliente_d.strip() or not rif_d.strip():
-                        st.error("Debe indicar Nombre del Cliente y RIF/Cédula.")
+                if submitted_venta:
+                    if not cliente_v.strip() or not rif_cli.strip():
+                        st.error("Debe indicar el nombre del Cliente/Comercio y su Cédula o RIF.")
                     else:
-                        sku_vd = prod_d.split(" | ")[0]
-                        prod_r = df_inv_disp[df_inv_disp["sku"] == sku_vd].iloc[0]
-                        if float(prod_r["stock_actual"]) < float(cant_d):
-                            st.error(f"Stock insuficiente. Disponible: {prod_r['stock_actual']}")
+                        sku_v = prod_v.split(" | ")[0]
+                        prod_row = df_inv_disp[df_inv_disp["sku"] == sku_v].iloc[0]
+                        if float(prod_row["stock_actual"]) < float(cant_v):
+                            st.error("Cantidad solicitada supera la existencia disponible en almacén.")
                         else:
-                            precio_ud = float(prod_r["precio_mayor_usd"]) if escala_d == "Mayorista" else float(prod_r["precio_detal_usd"])
-                            tot_usd = float(cant_d) * precio_ud
-                            tot_bs = tot_usd * float(tasa_bcv_global)
-                            cod_vd = generar_codigo("VTA", "ventas")
-                            f_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                            est_cob_d = "Cobrado" if cond_d == "Contado" else "Pendiente de Cobro"
+                            precio_u = float(prod_row["precio_mayor_usd"]) if escala_p == "Mayorista" else float(prod_row["precio_detal_usd"])
+                            if precio_u <= 0:
+                                precio_u = float(prod_row["costo_unitario_usd"]) * 1.25
+                            total_usd = round(float(cant_v) * precio_u, 2)
+                            total_bs = round(total_usd * float(tasa_bcv_global), 2)
+                            cod_vta = generar_codigo("VTA", "ventas")
+                            fecha_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                            est_cobro = "Cobrado" if cond_pago == "Contado" else "Pendiente de Cobro"
 
                             conn = get_connection()
                             cur = conn.cursor()
-                            cur.execute(
-                                """
-                                INSERT INTO ventas
-                                (codigo_venta, fecha, cliente_comercio, rif_cedula, territorio, municipio, promotor,
-                                 escala_precio, sku, cantidad, precio_unitario_usd, total_usd, tasa_bcv, total_bs,
-                                 condicion_pago, estado_despacho, estado_cobro, responsable)
-                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                                """,
-                                (
-                                    cod_vd, f_str, normalizar_texto_titulo(cliente_d), normalizar_rif_cedula(rif_d),
-                                    territorio_d, municipio_d, promotor_d, escala_d, sku_vd, float(cant_d),
-                                    precio_ud, tot_usd, float(tasa_bcv_global), tot_bs, cond_d, "Despachado",
-                                    est_cob_d, user["username"]
-                                )
-                            )
-                            cur.execute("UPDATE inventario SET stock_actual = stock_actual - %s WHERE sku = %s", (float(cant_d), sku_vd))
+                            cur.execute("UPDATE inventario SET stock_actual = stock_actual - ? WHERE sku = ?", (float(cant_v), sku_v))
+                            cur.execute("""
+                                INSERT INTO ventas (codigo_venta, fecha, cliente_comercio, rif_cedula, territorio, municipio, promotor, escala_precio, sku, cantidad, precio_unitario_usd, total_usd, tasa_bcv, total_bs, condicion_pago, estado_despacho, estado_cobro, responsable)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                cod_vta, fecha_str, normalizar_texto_titulo(cliente_v), normalizar_rif_cedula(rif_cli),
+                                zona_v, mun_v, promotor, escala_p, sku_v, float(cant_v), precio_u, total_usd,
+                                float(tasa_bcv_global), total_bs, cond_pago, "Despachado", est_cobro, user["username"]
+                            ))
                             conn.commit()
                             conn.close()
+                            registrar_auditoria_comercial(user, "Ventas", "VENTA_DIRECTA", cod_vta, f"Cliente {cliente_v} | ${total_usd:,.2f} | {est_cobro}")
 
-                            registrar_auditoria_comercial(user, "Ventas", "VENTA_DIRECTA", cod_vd, f"Cliente: {cliente_d} | Total: ${tot_usd:,.2f}")
-
-                            pdf_v = generar_pdf_comprobante(
-                                titulo_documento="Nota de Entrega y Guía de Despacho Comercial",
-                                codigo_documento=cod_vd,
+                            pdf_bytes = generar_pdf_comprobante(
+                                titulo_documento="Nota de Entrega, Facturación y Guía de Despacho",
+                                codigo_documento=cod_vta,
                                 unidad_emisora="Unidad de Despacho, Comercialización y Ventas",
                                 datos_generales={
-                                    "Cliente / Comercio": cliente_d,
-                                    "RIF / Cédula": normalizar_rif_cedula(rif_d),
-                                    "Territorio / Ruta": territorio_d,
-                                    "Municipio Destino": municipio_d,
-                                    "Promotor Asignado": promotor_d,
-                                    "Condición Pago": f"{cond_d} ({est_cob_d})"
+                                    "Cliente / Comercio": normalizar_texto_titulo(cliente_v),
+                                    "Cédula / RIF": normalizar_rif_cedula(rif_cli),
+                                    "Territorio / Municipio": f"{zona_v} - {mun_v}",
+                                    "Promotor": promotor,
+                                    "Condición / Cobro": f"{cond_pago} ({est_cobro})",
+                                    "Tasa BCV": f"Bs {tasa_bcv_global:,.2f} / $"
                                 },
-                                columnas_tabla=["SKU", "Descripción del Producto", "Bultos/Unid", "Precio Unit. ($)", "Subtotal ($)"],
-                                filas_tabla=[[sku_vd, prod_r["nombre"], f"{cant_d:,.2f}", f"${precio_ud:,.2f}", f"${tot_usd:,.2f}"]],
+                                columnas_tabla=["SKU", "Descripción", "Cantidad", "Precio Unit. ($)", "Total ($)"],
+                                filas_tabla=[[sku_v, prod_row["nombre"], f"{cant_v:,.2f}", f"${precio_u:,.2f}", f"${total_usd:,.2f}"]],
                                 totales={
-                                    "TOTAL A PAGAR ($):": f"${tot_usd:,.2f}",
-                                    "REF. BOLÍVARES (BCV):": f"Bs {tot_bs:,.2f}"
+                                    "TOTAL FACTURADO ($):": f"${total_usd:,.2f}",
+                                    "TOTAL BOLÍVARES:": f"Bs {total_bs:,.2f}"
                                 },
-                                observaciones=f"Tarifa aplicada: {escala_d}. Tasa referencial BCV: Bs {tasa_bcv_global:,.2f}/$.",
-                                firmas=("Jefe de Despacho y Ventas", "Recibido Conforme (Cliente)", "Control de Salida Almacén")
+                                observaciones="Mercancía despachada y descontada del inventario de la EPSDC.",
+                                firmas=("Jefe de Despacho / Ventas", "Transportista / Ruta", "Cliente / Recibido Conforme")
                             )
-                            st.session_state.ultimo_pdf_venta = pdf_v
-                            st.session_state.ultimo_cod_venta = cod_vd
-                            st.success(f"Venta `{cod_vd}` registrada por ${tot_usd:,.2f} (Bs {tot_bs:,.2f}).")
+                            st.session_state.ultimo_pdf_venta = pdf_bytes
+                            st.session_state.ultimo_cod_venta = cod_vta
+                            st.success(f"Venta {cod_vta} registrada por ${total_usd:,.2f} (Bs {total_bs:,.2f}).")
                             st.rerun()
 
         if st.session_state.ultimo_pdf_venta is not None:
             st.download_button(
-                label="Descargar Última Guía de Despacho (PDF)",
+                label="Descargar Guía de Despacho / Factura (PDF)",
                 data=st.session_state.ultimo_pdf_venta,
                 file_name=f"{st.session_state.ultimo_cod_venta}.pdf",
                 mime="application/pdf",
-                key="btn_descargar_guia_comercial"
+                key="btn_descargar_guia_venta"
             )
 
-        st.markdown("#### Exportación de Cierre Comercial (CSV y Excel)")
-        exp1, exp2 = st.columns(2)
-        if not df_ventas.empty:
-            csv_ventas = df_ventas.to_csv(index=False).encode("utf-8")
-            exp1.download_button(
-                label="Exportar Cierre de Ventas (.CSV)",
-                data=csv_ventas,
-                file_name=f"Cierre_Ventas_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
-        else:
-            exp1.info("No hay ventas registradas para exportar en CSV.")
-
+        st.markdown("#### Exportación de Datos Comerciales (.XLSX)")
         buf_com = io.BytesIO()
         with pd.ExcelWriter(buf_com, engine="openpyxl") as writer:
             df_clientes.to_excel(writer, sheet_name="Clientes_Cartera", index=False)
             df_preventas.to_excel(writer, sheet_name="Preventas", index=False)
-            df_ventas.to_excel(writer, sheet_name="Ventas", index=False)
+            df_ventas.to_excel(writer, sheet_name="Ventas_Despacho", index=False)
             df_bitacora.to_excel(writer, sheet_name="Bitacora_Cartera", index=False)
             df_audit.to_excel(writer, sheet_name="Auditoria_RBAC", index=False)
-        exp2.download_button(
-            label="Exportar Paquete Comercial Completo (.XLSX)",
+        st.download_button(
+            label="Descargar Reporte Integral Comercial (.XLSX)",
             data=buf_com.getvalue(),
-            file_name=f"Reporte_Comercial_Integral_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            file_name=f"Reporte_Comercial_EPSDC_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
 
-        st.markdown("#### Registro de Pedidos / Ventas Ejecutadas")
-        st.dataframe(df_ventas, use_container_width=True, hide_index=True)
-
-        st.markdown("#### Auditoría de Operaciones y Control de Permisos (RBAC)")
-        st.dataframe(df_audit, use_container_width=True, hide_index=True)
-
-# ==============================================================================
-# EXTENSIÓN OPERATIVA: METAS DIARIAS POR CIRCUITO, PROSPECCIÓN Y COMISIÓN 2%
-# ==============================================================================
-if modulo_activo == "4. Despacho, Comercialización y Ventas":
-    st.markdown("---")
-    st.markdown("## Control de Metas Diarias por Circuito, Prospección y Comisiones (2% sobre Kilos Cobrados)")
-
-    df_metas_c = query_df("SELECT * FROM metas_circuitos_diarias ORDER BY id ASC")
-    df_vtd = query_df("SELECT * FROM registro_ventas_diarias ORDER BY id DESC")
-    df_prosp = query_df("SELECT * FROM prospeccion_diaria ORDER BY id DESC")
-    df_cli_ext = query_df("SELECT * FROM clientes_cartera ORDER BY nombre_comercio ASC")
-
-    sub_m1, sub_m2, sub_m3, sub_m4 = st.tabs([
-        "A. Metas Diarias por Circuito",
-        "B. Venta Diaria y Liquidación 2%",
-        "C. Prospección Diaria",
-        "D. Reportes (Promotor, Circuito, Cliente, Consolidado)"
-    ])
-
-    with sub_m1:
-        st.markdown("### Matriz de Metas Diarias, Volúmenes y Precios por Circuito")
-        if not df_metas_c.empty:
-            m_view = df_metas_c.copy()
-            m_view["meta_bultos_dia"] = m_view["meta_bultos_4kg"] + m_view["meta_bultos_6kg"]
-            m_view["meta_kg_dia"] = (m_view["meta_bultos_4kg"] * 4) + (m_view["meta_bultos_6kg"] * 6)
-            m_view["meta_tm_mes"] = ((m_view["meta_kg_dia"] * m_view["dias_habiles_mes"]) / 1000.0).round(3)
-            st.dataframe(
-                m_view[[
-                    "circuito", "promotor", "segmento_principal", "meta_bultos_4kg", "meta_bultos_6kg",
-                    "meta_bultos_dia", "meta_kg_dia", "meta_prospeccion_dia", "meta_tm_mes",
-                    "precio_bodega_usd", "precio_supermercado_usd", "precio_mayorista_usd", "comision_pct"
-                ]],
-                use_container_width=True,
-                hide_index=True
-            )
-
-        if nivel_rbac in ["ADMIN", "SUPERVISOR"] and not df_metas_c.empty:
-            with st.expander("Ajustar Meta Diaria y Precios de un Circuito"):
-                with st.form("form_editar_meta_circuito"):
-                    c_sel = st.selectbox("Circuito", df_metas_c["circuito"].tolist())
-                    mrow = df_metas_c[df_metas_c["circuito"] == c_sel].iloc[0]
-                    e1, e2, e3, e4 = st.columns(4)
-                    em4 = e1.number_input("Meta Bultos 4kg/Día", min_value=0, value=int(mrow["meta_bultos_4kg"]), step=1)
-                    em6 = e2.number_input("Meta Bultos 6kg/Día", min_value=0, value=int(mrow["meta_bultos_6kg"]), step=1)
-                    epd = e3.number_input("Meta Prospección/Día", min_value=0, value=int(mrow["meta_prospeccion_dia"]), step=1)
-                    ecom = e4.number_input("Comisión (% Kilos Cobrados)", min_value=0.0, max_value=25.0, value=float(mrow["comision_pct"]), step=0.25)
-
-                    p1, p2, p3 = st.columns(3)
-                    pbod = p1.number_input("Precio Bodega ($/kg)", min_value=0.01, value=float(mrow["precio_bodega_usd"]), step=0.10)
-                    psup = p2.number_input("Precio Supermercados ($/kg)", min_value=0.01, value=float(mrow["precio_supermercado_usd"]), step=0.10)
-                    pmay = p3.number_input("Precio Mayorista ($/kg)", min_value=0.01, value=float(mrow["precio_mayorista_usd"]), step=0.10)
-
-                    if st.form_submit_button("Guardar Meta del Circuito", type="primary"):
-                        conn = get_connection()
-                        cur = conn.cursor()
-                        cur.execute(
-                            """
-                            UPDATE metas_circuitos_diarias
-                            SET meta_bultos_4kg = %s, meta_bultos_6kg = %s, meta_prospeccion_dia = %s,
-                                comision_pct = %s, precio_bodega_usd = %s, precio_supermercado_usd = %s,
-                                precio_mayorista_usd = %s, actualizado_en = %s
-                            WHERE circuito = %s
-                            """,
-                            (int(em4), int(em6), int(epd), float(ecom), float(pbod), float(psup), float(pmay), datetime.now().strftime("%Y-%m-%d %H:%M"), c_sel)
-                        )
-                        conn.commit()
-                        conn.close()
-                        registrar_auditoria_comercial(user, "MetasCircuitos", "ACTUALIZAR_META", c_sel, f"4kg={em4}, 6kg={em6}, prosp={epd}, com={ecom}%")
-                        st.success(f"Meta de `{c_sel}` actualizada.")
-                        st.rerun()
-
-    with sub_m2:
-        st.markdown("### Registro de Venta Diaria y Cálculo Automático de Comisión (2% sobre Kilos Cobrados)")
-        with st.form("form_venta_diaria_comision_v2"):
-            c1, c2, c3, c4 = st.columns(4)
-            fecha_vtd = c1.date_input("Fecha de Jornada", value=datetime.now().date(), key="vtd_fecha")
-            prom_vtd = c2.selectbox("Promotor", df_metas_c["promotor"].tolist() if not df_metas_c.empty else PROMOTORES_COMERCIALES, key="vtd_prom")
-            meta_row_vtd = df_metas_c[df_metas_c["promotor"] == prom_vtd].iloc[0].to_dict() if not df_metas_c.empty else {}
-            circ_vtd = c3.text_input("Circuito", value=meta_row_vtd.get("circuito", "Circuito 1"), disabled=True)
-            seg_vtd = c4.selectbox("Segmento de Venta", ["Bodega (1-40kg)", "Supermercados (50-200kg)", "Mayorista (>500kg)"], key="vtd_seg")
-
-            c5, c6, c7 = st.columns(3)
-            cli_opts_vtd = ["VENTA-MOSTRADOR | Cliente Mostrador / Ruta"] + (
-                df_cli_ext["codigo_cliente"] + " | " + df_cli_ext["nombre_comercio"] + " [" + df_cli_ext["rif_cedula"] + "]"
-            ).tolist() if not df_cli_ext.empty else ["VENTA-MOSTRADOR | Cliente Mostrador / Ruta"]
-            cli_vtd_sel = c5.selectbox("Cliente", cli_opts_vtd, key="vtd_cli")
-            est_cob_vtd = c6.selectbox("Estado de Cobro", ["Cobrado", "Cobro Parcial", "Pendiente de Cobro"], key="vtd_est")
-            precio_kg_calc = obtener_precio_segmento_circuito(meta_row_vtd, seg_vtd)
-            precio_vtd = c7.number_input("Precio Ref. por Kg ($ USD)", min_value=0.01, value=float(precio_kg_calc), step=0.10, format="%.2f", key="vtd_prec")
-
-            c8, c9, c10, c11 = st.columns(4)
-            bp4_vtd = c8.number_input("Bultos Preventa 4 kg", min_value=0.0, value=0.0, step=1.0, key="vtd_bp4")
-            bp6_vtd = c9.number_input("Bultos Preventa 6 kg", min_value=0.0, value=0.0, step=1.0, key="vtd_bp6")
-            bv4_vtd = c10.number_input("Bultos Vendidos 4 kg", min_value=0.0, value=10.0, step=1.0, key="vtd_bv4")
-            bv6_vtd = c11.number_input("Bultos Vendidos 6 kg", min_value=0.0, value=10.0, step=1.0, key="vtd_bv6")
-
-            c12, c13, c14, c15 = st.columns(4)
-            kg_cob_vtd = c12.number_input("Kilos Efectivamente Cobrados (kg)", min_value=0.0, value=100.0, step=5.0, key="vtd_kcob")
-            cap_vtd = c13.number_input("Clientes Nuevos Captados", min_value=0, value=1, step=1, key="vtd_cap")
-            meta_p_vtd = int(meta_row_vtd.get("meta_prospeccion_dia", 3))
-            com_p_vtd = float(meta_row_vtd.get("comision_pct", 2.0))
-            c14.metric("Meta Prosp. Día", f"{meta_p_vtd} clientes")
-            c15.metric("Comisión Cobranza", f"{com_p_vtd:.2f}%")
-
-            obs_vtd = st.text_input("Observaciones de Ruta / Cobranza", key="vtd_obs")
-            btn_save_vtd = st.form_submit_button("Guardar Venta Diaria y Calcular Comisión (2% Cobrado)", type="primary")
-
-        if btn_save_vtd:
-            m_calc = calcular_metricas_venta_y_comision(
-                bultos_prev_4kg=bp4_vtd,
-                bultos_prev_6kg=bp6_vtd,
-                bultos_vta_4kg=bv4_vtd,
-                bultos_vta_6kg=bv6_vtd,
-                kilos_cobrados=kg_cob_vtd,
-                precio_unitario_usd=precio_vtd,
-                comision_pct=com_p_vtd,
-                tasa_bcv=tasa_bcv_global,
-                clientes_nuevos=cap_vtd,
-                meta_prosp_dia=meta_p_vtd,
-                precio_override_usd=precio_vtd,
-            )
-            if m_calc["ventas_efectivas_kg"] > Decimal("0.00") and a_decimal(kg_cob_vtd) > m_calc["ventas_efectivas_kg"]:
-                st.error(f"Los kilos cobrados ({kg_cob_vtd}) no pueden superar los kilos vendidos ({m_calc['ventas_efectivas_kg']}).")
-            else:
-                cod_cli_v = ""
-                nom_cli_v = "Cliente Mostrador / Ruta"
-                rif_cli_v = ""
-                if not cli_vtd_sel.startswith("VENTA-MOSTRADOR") and not df_cli_ext.empty:
-                    cod_cli_v = cli_vtd_sel.split(" | ")[0]
-                    crow_v = df_cli_ext[df_cli_ext["codigo_cliente"] == cod_cli_v].iloc[0]
-                    nom_cli_v = crow_v["nombre_comercio"]
-                    rif_cli_v = crow_v["rif_cedula"]
-
-                cod_vtd_new = registrar_venta_diaria_atomica(
-                    {
-                        "fecha": fecha_vtd.strftime("%Y-%m-%d"),
-                        "promotor": prom_vtd,
-                        "circuito": circ_vtd,
-                        "codigo_cliente": cod_cli_v,
-                        "cliente_nombre": nom_cli_v,
-                        "rif_cliente": rif_cli_v,
-                        "segmento_venta": seg_vtd,
-                        "precio_unitario_usd": m_calc["precio_unitario_usd"],
-                        "bultos_prev_4kg": bp4_vtd,
-                        "bultos_prev_6kg": bp6_vtd,
-                        "total_bultos_prev": m_calc["total_bultos_prev"],
-                        "bultos_vendidos_4kg": bv4_vtd,
-                        "bultos_vendidos_6kg": bv6_vtd,
-                        "ventas_efectivas_kg": m_calc["ventas_efectivas_kg"],
-                        "kilos_cobrados": kg_cob_vtd,
-                        "clientes_nuevos_captados": cap_vtd,
-                        "meta_prosp_dia": meta_p_vtd,
-                        "cumplimiento_prosp_pct": m_calc["cumplimiento_prosp_pct"],
-                        "ventas_totales_usd": m_calc["ventas_totales_usd"],
-                        "tasa_bcv": tasa_bcv_global,
-                        "ventas_totales_bs": m_calc["ventas_totales_bs"],
-                        "comision_pct": com_p_vtd,
-                        "comision_ventas_ref_usd": m_calc["comision_ventas_ref_usd"],
-                        "comision_kilos_cobrados_usd": m_calc["comision_kilos_cobrados_usd"],
-                        "comision_total_usd": m_calc["comision_total_usd"],
-                        "estado_cobro": est_cob_vtd,
-                        "observaciones": normalizar_texto_titulo(obs_vtd),
-                    },
-                    user,
-                )
-                st.success(
-                    f"Registro `{cod_vtd_new}` guardado | Vendido: {m_calc['ventas_efectivas_kg']:,.1f} kg (${m_calc['ventas_totales_usd']:,.2f}) | "
-                    f"Cobrado: {kg_cob_vtd:,.1f} kg | Comisión Liquidable (2% cobrado): ${m_calc['comision_total_usd']:,.2f}"
-                )
-                st.rerun()
-
-        if not df_vtd.empty:
-            st.markdown("#### Liquidación Posterior de Kilos Cobrados (Ventas a Crédito o Cobro Parcial)")
-            pend_cob = df_vtd[df_vtd["kilos_cobrados"] < df_vtd["ventas_efectivas_kg"]]
-            if not pend_cob.empty:
-                with st.form("form_abono_kg_cob"):
-                    reg_sel = st.selectbox(
-                        "Registro con Saldo por Cobrar",
-                        pend_cob["codigo_registro"] + " | " + pend_cob["promotor"] + " | " + pend_cob["cliente_nombre"] +
-                        " (Cobrado: " + pend_cob["kilos_cobrados"].astype(str) + "/" + pend_cob["ventas_efectivas_kg"].astype(str) + " kg)"
-                    )
-                    kg_ab = st.number_input("Kilos Cobrados en este Abono (kg)", min_value=0.1, value=10.0, step=5.0)
-                    if st.form_submit_button("Registrar Cobro en Kg y Liberar Comisión 2%", type="primary"):
-                        try:
-                            cod_r_target = reg_sel.split(" | ")[0]
-                            res_ab = registrar_abono_kilos_cobrados(cod_r_target, kg_ab, user)
-                            st.success(
-                                f"Abono aplicado a `{cod_r_target}` | Cobrado acumulado: {res_ab['nuevo_kg_cobrado']:,.1f} kg | "
-                                f"Comisión liberada: ${res_ab['comision_liberada_usd']:,.2f} | Estado: `{res_ab['estado_cobro']}`"
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.error(str(e))
-            else:
-                st.info("Todos los registros diarios tienen sus kilos 100% cobrados.")
-
-    with sub_m3:
-        st.markdown("### Registro y Seguimiento de Prospección Diaria")
-        with st.form("form_prospeccion_diaria"):
-            p1, p2, p3, p4 = st.columns(4)
-            fecha_pr = p1.date_input("Fecha Captación", value=datetime.now().date(), key="pr_fecha")
-            prom_pr = p2.selectbox("Promotor", df_metas_c["promotor"].tolist() if not df_metas_c.empty else PROMOTORES_COMERCIALES, key="pr_prom")
-            mrow_pr = df_metas_c[df_metas_c["promotor"] == prom_pr].iloc[0].to_dict() if not df_metas_c.empty else {}
-            circ_pr = p3.text_input("Circuito", value=mrow_pr.get("circuito", "Circuito 1"), disabled=True)
-            mun_pr = p4.selectbox("Municipio", MUNICIPIOS_OPERATIVOS, key="pr_mun")
-
-            p5, p6, p7, p8 = st.columns(4)
-            com_pr = p5.text_input("Comercio / Prospecto", placeholder="Ej: Abasto Los Andes")
-            rif_pr = p6.text_input("RIF / Cédula", placeholder="Ej: J-40112233-0")
-            tel_pr = p7.text_input("Teléfono", placeholder="Ej: 0414-5550000")
-            seg_pr = p8.selectbox("Segmento", ["Bodega (1-40kg)", "Supermercados (50-200kg)", "Mayorista (>500kg)"], key="pr_seg")
-
-            p9, p10 = st.columns(2)
-            pot_kg_pr = p9.number_input("Potencial Semanal Estimado (kg)", min_value=0.0, value=50.0, step=10.0)
-            notas_pr = p10.text_input("Notas de Visita / Requerimiento")
-            btn_save_pr = st.form_submit_button("Guardar Prospecto y Vincular a Cartera", type="primary")
-
-        if btn_save_pr:
-            if not com_pr.strip() or not rif_pr.strip():
-                st.error("Complete el nombre del comercio/prospecto y su RIF/Cédula.")
-            else:
-                cod_pr = generar_codigo("PROS", "prospeccion_diaria")
-                rif_n = normalizar_rif_cedula(rif_pr)
-                tel_n = normalizar_telefono(tel_pr)
-                com_n = normalizar_texto_titulo(com_pr)
-                f_str = fecha_pr.strftime("%Y-%m-%d")
-
-                conn = get_connection()
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    INSERT INTO prospeccion_diaria
-                    (codigo_prospecto, fecha, promotor, circuito, municipio, comercio_prospecto,
-                     rif_cedula, telefono, segmento, potencial_kg_semana, estatus_prospeccion,
-                     convertido_a_cliente, codigo_cliente_vinculado, notas, registrado_por)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Captado / Prospecto', 0, '', %s, %s)
-                    """,
-                    (cod_pr, f_str, prom_pr, circ_pr, mun_pr, com_n, rif_n, tel_n, seg_pr, float(pot_kg_pr), normalizar_texto_titulo(notas_pr), user["username"])
-                )
-                conn.commit()
-                conn.close()
-                registrar_auditoria_comercial(user, "Prospeccion", "CAPTAR_PROSPECTO", cod_pr, f"{com_n} ({rif_n}) | {prom_pr} | {circ_pr}")
-                st.success(f"Prospecto `{cod_pr}` registrado para `{com_n}` en `{circ_pr}`.")
-                st.rerun()
-
-        st.dataframe(df_prosp, use_container_width=True, hide_index=True)
-
-    with sub_m4:
-        st.markdown("### Reportes Gerenciales: Por Promotor, Circuito, Cliente y Consolidado")
-        rep_pack = construir_reportes_comerciales(df_metas_c, df_vtd, df_prosp, df_cli_ext)
-
-        rep_t1, rep_t2, rep_t3, rep_t4 = st.tabs([
-            "Por Promotor",
-            "Por Circuito",
-            "Por Cliente",
-            "Consolidado General"
-        ])
-
-        with rep_t1:
-            if not rep_pack["por_promotor"].empty:
-                st.dataframe(rep_pack["por_promotor"], use_container_width=True, hide_index=True)
-            else:
-                st.info("Sin datos para reporte por promotor.")
-
-        with rep_t2:
-            if not rep_pack["por_circuito"].empty:
-                st.dataframe(rep_pack["por_circuito"], use_container_width=True, hide_index=True)
-            else:
-                st.info("Sin datos para reporte por circuito.")
-
-        with rep_t3:
-            if not rep_pack["por_cliente"].empty:
-                st.dataframe(rep_pack["por_cliente"], use_container_width=True, hide_index=True)
-            else:
-                st.info("Sin ventas registradas por cliente aún.")
-
-        with rep_t4:
-            tot_kg_v = float(df_vtd["ventas_efectivas_kg"].sum()) if not df_vtd.empty else 0.0
-            tot_kg_c = float(df_vtd["kilos_cobrados"].sum()) if not df_vtd.empty else 0.0
-            tot_vta_usd = float(df_vtd["ventas_totales_usd"].sum()) if not df_vtd.empty else 0.0
-            tot_com_liq = float(df_vtd["comision_kilos_cobrados_usd"].sum()) if not df_vtd.empty else 0.0
-            tot_prosp = int(len(df_prosp)) if not df_prosp.empty else 0
-
-            g1, g2, g3, g4, g5 = st.columns(5)
-            g1.metric("Volumen Vendido (kg)", f"{tot_kg_v:,.1f} kg", f"{tot_kg_v/1000:.3f} TM")
-            g2.metric("Kilos Cobrados (kg)", f"{tot_kg_c:,.1f} kg", f"{tot_kg_c/1000:.3f} TM")
-            g3.metric("Ventas Totales ($)", f"${tot_vta_usd:,.2f}", f"Bs {tot_vta_usd * tasa_bcv_global:,.2f}")
-            g4.metric("Comisión 2% Cobrada ($)", f"${tot_com_liq:,.2f}", f"Bs {tot_com_liq * tasa_bcv_global:,.2f}")
-            g5.metric("Prospectos Registrados", f"{tot_prosp}", f"En 6 circuitos")
-
-            st.markdown("##### Detalle Completo de Ventas Diarias y Comisiones")
-            st.dataframe(df_vtd, use_container_width=True, hide_index=True)
+        st.markdown("#### Bitácora de Auditoría de Acciones Comerciales (RBAC)")
+        if nivel_rbac in ["ADMIN", "SUPERVISOR"]:
+            st.dataframe(df_audit, use_container_width=True, hide_index=True)
+        else:
+            st.dataframe(df_audit[df_audit["usuario"] == user["username"]], use_container_width=True, hide_index=True)
