@@ -89,12 +89,12 @@ def render_logo(logo_path: Path, caption_fallback: str = ""):
 # CONSTANTES OPERATIVAS Y ARITMÉTICA DECIMAL
 # ==============================================================================
 TERRITORIOS_YARACUY = [
-    "Circuito 01 - Eje Metropolitano",
-    "Zona 02 - Eje Productivo Sur",
-    "Zona 03 - Eje Centro-Occidente",
-    "Zona 04 - Eje Centro-Norte",
+    "Zona 01 - Eje Metropolitano San Felipe / Independencia / Cocorote",
+    "Zona 02 - Eje Productivo Sur Nirgua / Montalban, Miranda, Bejuma",
+    "Zona 03 - Eje Centro-Occidente Bruzual / Urachiche / Paez / Pena",
+    "Zona 04 - Eje Centro-Norte Sucre / Aristides Bastida / La Trinidada",
     "Zona 05 - Eje Bolívar / Veroes / Monge",
-    "Circuito 06 - Eje Costero Morón / Pto. Cabello",
+    "Zona 06 - Eje Costero Morón / Pto. Cabello",
 ]
 
 MUNICIPIOS_OPERATIVOS = [
